@@ -19,12 +19,14 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent
 WORK_DIR = ROOT_DIR / "_poc_work"
@@ -48,6 +50,107 @@ def _fmt_gib(num_bytes: int | float) -> str:
 
 def _fmt_mib(num_bytes: int | float) -> str:
     return f"{num_bytes / (1024 ** 2):.2f} MiB"
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GB"
+    if num_bytes >= 1024 ** 2:
+        return f"{num_bytes / (1024 ** 2):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes} B"
+
+
+def _format_stream_progress(info: dict[str, Any], label: str, base_pct: int, span_pct: int) -> tuple[int, str]:
+    downloaded = int(info.get("downloaded_bytes") or 0)
+    total = info.get("total_bytes") or info.get("total_bytes_estimate")
+    frag_idx = info.get("fragment_index")
+    frag_cnt = info.get("fragment_count")
+
+    dl_pct: Optional[int] = None
+    if isinstance(total, (int, float)) and total > 0:
+        dl_pct = max(0, min(100, int(round((downloaded / float(total)) * 100))))
+    elif isinstance(frag_idx, (int, float)) and isinstance(frag_cnt, (int, float)) and frag_cnt > 0:
+        dl_pct = max(0, min(100, int(round((float(frag_idx) / float(frag_cnt)) * 100))))
+
+    overall_pct = base_pct + (int(round((dl_pct / 100.0) * span_pct)) if dl_pct is not None else 0)
+    parts: list[str] = []
+    if frag_idx is not None:
+        parts.append(f"frag {int(frag_idx)}/{int(frag_cnt)}" if frag_cnt else f"frag {int(frag_idx)}")
+    if downloaded > 0:
+        parts.append(f"{_format_bytes(downloaded)} / {_format_bytes(int(total))}" if total else _format_bytes(downloaded))
+    spd = info.get("speed")
+    if isinstance(spd, (int, float)) and spd > 0:
+        parts.append(f"{_format_bytes(int(spd))}/s")
+    eta = info.get("eta")
+    if isinstance(eta, (int, float)) and eta >= 0:
+        m, s = divmod(int(round(eta)), 60)
+        h, m = divmod(m, 60)
+        parts.append(f"ETA {h}h {m:02d}m" if h > 0 else f"ETA {m:02d}:{s:02d}")
+
+    prefix = f"{label}... {dl_pct}%" if dl_pct is not None else f"{label}..."
+    detail = f" ({' · '.join(parts)})" if parts else ""
+    return overall_pct, f"{prefix}{detail}"
+
+
+class _StatusPublisher:
+    """Publishes live stage/progress/logs to `status.json` and optionally syncs to GitHub Release."""
+
+    def __init__(self, status_path: Path, release_tag: str | None = None):
+        self.status_path = status_path
+        self.release_tag = release_tag
+        self._lock = threading.Lock()
+        self._logs: list[dict[str, str]] = []
+        self._state: dict[str, Any] = {
+            "stage": "preparing",
+            "progress": 10,
+            "progress_message": "Preparing cloud worker...",
+            "logs": self._logs,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._last_upload = 0.0
+        self._last_log_msg = ""
+
+    def update(self, stage: str, progress: int, message: str, *, log_message: str | None = None, force_sync: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._state["stage"] = stage
+            self._state["progress"] = max(0, min(100, int(progress)))
+            self._state["progress_message"] = message
+            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            if log_message and log_message != self._last_log_msg:
+                self._last_log_msg = log_message
+                self._logs.append(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "level": "info",
+                        "stage": stage,
+                        "message": log_message,
+                    }
+                )
+                if len(self._logs) > 200:
+                    del self._logs[:-200]
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            self.status_path.write_text(json.dumps(self._state), encoding="utf-8")
+
+        if self.release_tag and os.getenv("GH_TOKEN") and (force_sync or (now - self._last_upload) >= 8.0):
+            self._last_upload = now
+            threading.Thread(target=self._upload_status, daemon=True).start()
+
+    def _upload_status(self) -> None:
+        if not self.release_tag:
+            return
+        try:
+            subprocess.run(
+                ["gh", "release", "upload", self.release_tag, str(self.status_path), "--clobber"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except Exception:
+            pass
 
 
 def _get_max_source_bytes() -> int:
@@ -236,10 +339,43 @@ async def run_job(
     task_id = job_id or f"job-{uuid.uuid4().hex[:10]}"
     clips_dir = OUTPUT_DIR / task_id
     clips_dir.mkdir(parents=True, exist_ok=True)
+    release_tag = os.getenv("CUTLINE_RELEASE_TAG", "").strip() or None
+    publisher = _StatusPublisher(clips_dir / "status.json", release_tag=release_tag)
     audio_path: Path | None = None
     video_path: Path | None = None
     audio_first = False
     section_mode = "unknown"
+
+    def _dir_bytes(path: Path) -> int:
+        total = 0
+        if not path.exists():
+            return 0
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    async def _run_with_heartbeat(coro, *, stage: str, base_pct: int, label: str, interval: float = 8.0, watch_dir: Path | None = None):
+        started = time.monotonic()
+        task = asyncio.ensure_future(coro)
+        while not task.done():
+            await asyncio.sleep(interval)
+            if task.done():
+                break
+            elapsed = int(round(time.monotonic() - started))
+            m, s = divmod(elapsed, 60)
+            elapsed_str = f"{m}m {s:02d}s" if m > 0 else f"{s}s"
+            size_part = ""
+            if watch_dir is not None:
+                b = _dir_bytes(watch_dir)
+                if b > 0:
+                    size_part = f" · {_format_bytes(b)} downloaded"
+            msg = f"{label} ({elapsed_str} elapsed{size_part})"
+            publisher.update(stage, base_pct, msg, log_message=msg)
+        return await task
 
     source_type = VideoService.determine_source_type(url)
     if source_type == "video_url":
@@ -298,36 +434,60 @@ async def run_job(
 
         # 2. Audio-first download
         t_audio_start = time.monotonic()
-        _log("audio_download", f"Downloading audio-only / minimal analysis stream ({source_type})...")
+        audio_msg = f"Downloading audio ({source_type})..."
+        _log("audio_download", audio_msg)
+        publisher.update("downloading", 18, audio_msg, log_message=audio_msg, force_sync=True)
+        stream_task_dir = TEMP_DIR / "stream-work" / task_id
         if source_type in {"twitch", "kick"}:
             try:
-                audio_path = await run_stream_download(
-                    download_stream_audio,
-                    canonical,
-                    source_duration,
-                    task_id,
-                    operation=PROCESSING_OPERATION,
-                    should_cancel=never_cancel,
+                audio_path = await _run_with_heartbeat(
+                    run_stream_download(
+                        download_stream_audio,
+                        canonical,
+                        source_duration,
+                        task_id,
+                        operation=PROCESSING_OPERATION,
+                        should_cancel=never_cancel,
+                    ),
+                    stage="downloading",
+                    base_pct=22,
+                    label="Downloading audio",
+                    interval=8.0,
+                    watch_dir=stream_task_dir,
                 )
                 audio_first = True
             except StreamSourceError:
                 raise
             except Exception as exc:
                 _log("audio_download", f"Audio-only stream failed ({exc}); falling back to full stream download.")
-                video_path = await run_stream_download(
-                    download_stream_video,
-                    canonical,
-                    source_duration,
-                    task_id,
-                    operation=PROCESSING_OPERATION,
-                    should_cancel=never_cancel,
+                video_path = await _run_with_heartbeat(
+                    run_stream_download(
+                        download_stream_video,
+                        canonical,
+                        source_duration,
+                        task_id,
+                        operation=PROCESSING_OPERATION,
+                        should_cancel=never_cancel,
+                    ),
+                    stage="downloading",
+                    base_pct=22,
+                    label="Downloading video (fallback)",
+                    interval=8.0,
+                    watch_dir=stream_task_dir,
                 )
                 audio_path = video_path
                 audio_first = False
         else:
             try:
                 audio_dir = TEMP_DIR / task_id / "yt-audio"
-                audio_path = await run_in_thread(_download_youtube_audio_only, canonical, audio_dir, max_source_bytes)
+                audio_path = await _run_with_heartbeat(
+                    run_in_thread(_download_youtube_audio_only, canonical, audio_dir, max_source_bytes),
+                    stage="downloading",
+                    base_pct=22,
+                    label="Downloading audio",
+                    interval=8.0,
+                    watch_dir=audio_dir,
+                )
                 audio_first = True
             except Exception as exc:
                 _log("audio_download", f"YouTube audio-only failed ({exc}); falling back to full video download.")
@@ -342,30 +502,35 @@ async def run_job(
             raise RuntimeError("Failed to download analysis audio.")
         metrics["audio_download_seconds"] = round(time.monotonic() - t_audio_start, 2)
         metrics["audio_bytes"] = audio_path.stat().st_size
-        _log(
-            "audio_download",
-            f"Analysis media ready: {_fmt_mib(metrics['audio_bytes'])} in {metrics['audio_download_seconds']}s "
-            f"(audio_first={audio_first})",
-        )
+        audio_done_msg = f"Audio ready ({_fmt_mib(metrics['audio_bytes'])} in {metrics['audio_download_seconds']}s)"
+        _log("audio_download", audio_done_msg)
+        publisher.update("downloading", 30, audio_done_msg, log_message=audio_done_msg, force_sync=True)
 
         # 3. Transcribe with cached Whisper base model
         t_tx_start = time.monotonic()
         _log("transcribe", "Transcribing audio with cached Whisper (base)...")
-        transcript_text = await VideoService.generate_transcript(
-            audio_path,
-            processing_mode="fast",
-            source_url=canonical if source_type == "youtube" else None,
+        publisher.update("transcribing", 35, "Transcribing with Whisper (base)...", log_message="Transcription started (Whisper base)", force_sync=True)
+        transcript_text = await _run_with_heartbeat(
+            VideoService.generate_transcript(
+                audio_path,
+                processing_mode="fast",
+                source_url=canonical if source_type == "youtube" else None,
+            ),
+            stage="transcribing",
+            base_pct=42,
+            label="Transcribing with Whisper (base)",
+            interval=10.0,
         )
         transcript_data = await run_in_thread(load_cached_transcript_data, audio_path)
         metrics["transcribe_seconds"] = round(time.monotonic() - t_tx_start, 2)
-        _log(
-            "transcribe",
-            f"Transcript ready ({len(transcript_text or '')} chars) in {metrics['transcribe_seconds']}s",
-        )
+        tx_done_msg = f"Transcription completed ({len(transcript_text or '')} chars in {metrics['transcribe_seconds']}s)"
+        _log("transcribe", tx_done_msg)
+        publisher.update("transcribing", 52, tx_done_msg, log_message=tx_done_msg, force_sync=True)
 
         # 4. Highlight selection using existing local heuristic selector
         t_hl_start = time.monotonic()
         _log("analyze", "Selecting highlights with local_highlights.py (transcript + audio energy heuristic)...")
+        publisher.update("analyzing", 55, "Finding highlights...", log_message="Finding highlights...", force_sync=True)
         file_duration = VideoService._get_file_duration(audio_path) or float(source_duration or 0.0)
         segments = await run_in_thread(
             select_local_highlights,
@@ -380,22 +545,33 @@ async def run_job(
         if max_clips > 0:
             segments = segments[:max_clips]
         metrics["highlight_seconds"] = round(time.monotonic() - t_hl_start, 2)
-        _log("analyze", f"Selected {len(segments)} highlight(s) in {metrics['highlight_seconds']}s")
+        hl_done_msg = f"Selected {len(segments)} highlight(s) in {metrics['highlight_seconds']}s"
+        _log("analyze", hl_done_msg)
+        publisher.update("analyzing", 62, hl_done_msg, log_message=hl_done_msg, force_sync=True)
 
         # 5. Section-only video download for selected timestamps
         t_sec_start = time.monotonic()
         if audio_first:
-            _log("section_download", f"Downloading ONLY selected video sections ({len(segments)} clip window(s))...")
+            sec_msg = f"Downloading selected video sections ({len(segments)} window(s))..."
+            _log("section_download", sec_msg)
+            publisher.update("downloading_sections", 65, sec_msg, log_message=sec_msg, force_sync=True)
             if source_type in {"twitch", "kick"}:
                 try:
-                    video_path = await run_stream_download(
-                        download_stream_sections,
-                        canonical,
-                        segments,
-                        file_duration,
-                        task_id,
-                        operation=PROCESSING_OPERATION,
-                        should_cancel=never_cancel,
+                    video_path = await _run_with_heartbeat(
+                        run_stream_download(
+                            download_stream_sections,
+                            canonical,
+                            segments,
+                            file_duration,
+                            task_id,
+                            operation=PROCESSING_OPERATION,
+                            should_cancel=never_cancel,
+                        ),
+                        stage="downloading_sections",
+                        base_pct=68,
+                        label="Downloading selected video sections",
+                        interval=8.0,
+                        watch_dir=stream_task_dir,
                     )
                     await run_in_thread(
                         copy_transcript_sidecar,
@@ -476,7 +652,10 @@ async def run_job(
         clips_meta: list[dict[str, Any]] = []
 
         for index, segment in enumerate(segments):
-            _log("render", f"Rendering clip {index + 1} of {len(segments)}...")
+            render_msg = f"Rendering clip {index + 1} of {len(segments)}..."
+            _log("render", render_msg)
+            render_pct = 75 + int(((index + 0.2) / max(1, len(segments))) * 18)
+            publisher.update("rendering", render_pct, render_msg, log_message=render_msg, force_sync=True)
             render_segment = localize_segment(segment, time_map) if time_map else segment
             clip_info = await VideoService.create_single_clip(
                 video_path=video_path,
@@ -523,10 +702,15 @@ async def run_job(
                     "shareability_score": int(clip_info.get("shareability_score") or 0),
                 }
             )
-            _log("render", f"Clip {index + 1} ready: {out_path.name} ({_fmt_mib(out_size)})")
+            done_clip_msg = f"Clip {index + 1} of {len(segments)} ready: {out_path.name} ({_fmt_mib(out_size)})"
+            _log("render", done_clip_msg)
+            done_pct = 75 + int(((index + 1) / max(1, len(segments))) * 18)
+            publisher.update("rendering", done_pct, done_clip_msg, log_message=done_clip_msg, force_sync=True)
 
         if not clips_meta:
             raise RuntimeError("All selected clips failed to render.")
+
+        publisher.update("uploading", 95, f"Uploading {len(clips_meta)} clip(s)...", log_message=f"Uploading {len(clips_meta)} clip(s)...", force_sync=True)
 
         metrics["render_seconds"] = round(time.monotonic() - t_render_start, 2)
         metrics["total_seconds"] = round(time.monotonic() - t_job_start, 2)

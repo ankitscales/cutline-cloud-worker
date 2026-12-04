@@ -79,10 +79,22 @@ jobs:
           path: ~/.cache/whisper
           key: whisper-base-v1
 
+      - name: Initialize live status release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="job-${{ inputs.job_id || github.run_id }}"
+          gh release create "$TAG" \
+            --title "Cutline Job ${{ inputs.job_id || github.run_id }}" \
+            --notes "Generated clip assets (publicly accessible by direct URL)." \
+            --prerelease || true
+
       - name: Run Cutline audio-first section pipeline
         id: run_poc
         env:
           CUTLINE_MAX_SOURCE_BYTES: "8589934592"
+          CUTLINE_RELEASE_TAG: "job-${{ inputs.job_id || github.run_id }}"
+          GH_TOKEN: ${{ github.token }}
         run: |
           df -h
           python poc_runner.py \
@@ -100,10 +112,7 @@ jobs:
         run: |
           TAG="job-${{ inputs.job_id || github.run_id }}"
           CLIPS_DIR="${{ steps.run_poc.outputs.clips_dir }}"
-          gh release create "$TAG" "$CLIPS_DIR"/*.mp4 "$CLIPS_DIR"/manifest.json \
-            --title "Cutline Job ${{ inputs.job_id || github.run_id }}" \
-            --notes "Generated clip assets (publicly accessible by direct URL)." \
-            --prerelease
+          gh release upload "$TAG" "$CLIPS_DIR"/*.mp4 "$CLIPS_DIR"/manifest.json --clobber
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Clean up runner workspace
