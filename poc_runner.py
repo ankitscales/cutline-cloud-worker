@@ -21,15 +21,87 @@ WORK_DIR = ROOT_DIR / "_poc_work"
 TEMP_DIR = WORK_DIR / "temp"
 OUTPUT_DIR = WORK_DIR / "clips"
 
+DEFAULT_MAX_SOURCE_BYTES = 8_589_934_592  # 8 GiB
+GITHUB_RELEASE_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB per GitHub Release asset
+PROCESSING_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB for Whisper, FFmpeg temp & output
+MIN_RUNNER_FREE_BYTES = 3 * 1024 * 1024 * 1024  # Absolute minimum free disk to start
+
 
 def _log(stage: str, msg: str) -> None:
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
     print(f"[{ts}] [{stage}] {msg}", flush=True)
 
 
-def _configure_env() -> None:
+def _fmt_gib(num_bytes: int | float) -> str:
+    return f"{num_bytes / (1024 ** 3):.2f} GiB"
+
+
+def _get_max_source_bytes() -> int:
+    raw = os.getenv("CUTLINE_MAX_SOURCE_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_SOURCE_BYTES
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid CUTLINE_MAX_SOURCE_BYTES={raw!r}: must be an integer.") from exc
+    if val <= 0:
+        raise ValueError(f"Invalid CUTLINE_MAX_SOURCE_BYTES={raw!r}: must be positive.")
+    return val
+
+
+def _extract_expected_bytes(meta: dict | None) -> int | None:
+    if not isinstance(meta, dict):
+        return None
+    for key in ("filesize", "filesize_approx"):
+        val = meta.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    return None
+
+
+def _check_disk_space(max_source_bytes: int, expected_bytes: int | None = None) -> int:
+    """Verify runner disk space before downloading. Returns available free bytes."""
+    free_bytes = shutil.disk_usage(WORK_DIR).free
+    _log(
+        "preflight",
+        f"Configured source limit: {_fmt_gib(max_source_bytes)} ({max_source_bytes:,} bytes) | "
+        f"Runner free disk: {_fmt_gib(free_bytes)} ({free_bytes:,} bytes)",
+    )
+
+    if expected_bytes is not None:
+        _log("preflight", f"Reported source size: {_fmt_gib(expected_bytes)} ({expected_bytes:,} bytes)")
+        if expected_bytes > max_source_bytes:
+            raise RuntimeError(
+                f"Source video ({_fmt_gib(expected_bytes)}) exceeds CUTLINE_MAX_SOURCE_BYTES "
+                f"({_fmt_gib(max_source_bytes)})."
+            )
+        needed = expected_bytes + PROCESSING_HEADROOM_BYTES
+        if free_bytes < needed:
+            raise RuntimeError(
+                f"Insufficient runner disk space: {_fmt_gib(free_bytes)} free, but "
+                f"{_fmt_gib(needed)} is needed ({_fmt_gib(expected_bytes)} source + "
+                f"{_fmt_gib(PROCESSING_HEADROOM_BYTES)} processing headroom)."
+            )
+    else:
+        if free_bytes < MIN_RUNNER_FREE_BYTES:
+            raise RuntimeError(
+                f"Insufficient runner disk space: only {_fmt_gib(free_bytes)} free "
+                f"(minimum {_fmt_gib(MIN_RUNNER_FREE_BYTES)} required)."
+            )
+        recommended = max_source_bytes + PROCESSING_HEADROOM_BYTES
+        if free_bytes < recommended:
+            _log(
+                "preflight",
+                f"Warning: {_fmt_gib(free_bytes)} free is below full {_fmt_gib(recommended)} "
+                f"headroom (8 GiB max + 2 GiB temp/model/clip); download will abort if disk fills.",
+            )
+    return free_bytes
+
+
+def _configure_env() -> int:
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    max_source_bytes = _get_max_source_bytes()
 
     # Force 100% local/zero-LLM SupoClips configuration
     for key in (
@@ -56,6 +128,8 @@ def _configure_env() -> None:
     os.environ["YOUTUBE_DOWNLOAD_PROVIDER"] = "yt_dlp"
     os.environ["YOUTUBE_METADATA_PROVIDER"] = "yt_dlp"
     os.environ["YOUTUBE_SOURCE_CACHE"] = "off"
+    os.environ["CUTLINE_MAX_SOURCE_BYTES"] = str(max_source_bytes)
+    os.environ["YOUTUBE_DOWNLOAD_MAX_BYTES"] = str(max_source_bytes)
     os.environ["TEMP_DIR"] = str(TEMP_DIR)
     os.environ["OUTPUT_DIR"] = str(OUTPUT_DIR)
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -63,6 +137,7 @@ def _configure_env() -> None:
 
     if str(ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(ROOT_DIR))
+    return max_source_bytes
 
 
 async def run_poc(
@@ -73,7 +148,7 @@ async def run_poc(
     clip_length: str = "short",
     add_subtitles: bool = True,
 ) -> Path:
-    _configure_env()
+    max_source_bytes = _configure_env()
 
     from app.local_highlights import select_local_highlights
     from supoclip.broll import BRollSession
@@ -132,9 +207,11 @@ async def run_poc(
         async def progress_cb(pct: int, msg: str, _status: str = "processing") -> None:
             _log("progress", f"{pct}% - {msg}")
 
+        _check_disk_space(max_source_bytes, _extract_expected_bytes(meta))
+
         _log("download", "Downloading source video on cloud runner...")
         if source_type == "youtube":
-            budget = ByteBudget(getattr(cfg, "youtube_download_max_bytes", 2_000_000_000))
+            budget = ByteBudget(getattr(cfg, "youtube_download_max_bytes", max_source_bytes))
             video_path = await VideoService.download_video(
                 canonical,
                 task_id=task_id,
@@ -206,7 +283,13 @@ async def run_poc(
             raise RuntimeError("Clip rendering failed.")
 
         out_path = Path(clip_info["path"])
-        _log("render", f"Clip ready: {out_path.name} ({out_path.stat().st_size / (1024 * 1024):.2f} MB)")
+        out_size = out_path.stat().st_size
+        if out_size >= GITHUB_RELEASE_MAX_BYTES:
+            raise RuntimeError(
+                f"Rendered clip {out_path.name} is {_fmt_gib(out_size)}, which exceeds "
+                f"GitHub Releases' 2 GiB per-file limit."
+            )
+        _log("render", f"Clip ready: {out_path.name} ({out_size / (1024 * 1024):.2f} MB)")
         return out_path
     finally:
         try:

@@ -65,7 +65,10 @@ jobs:
 
       - name: Run Cutline PoC pipeline
         id: run_poc
+        env:
+          CUTLINE_MAX_SOURCE_BYTES: "8589934592"
         run: |
+          df -h
           python poc_runner.py \
             --url "${{ inputs.video_url }}" \
             --output-format "${{ inputs.output_format }}" \

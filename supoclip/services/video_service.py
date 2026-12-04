@@ -2211,7 +2211,7 @@ class VideoService:
 
             if source_type == "youtube":
                 job_budget = ByteBudget(
-                    getattr(runtime_config, "youtube_download_max_bytes", 2_000_000_000)
+                    getattr(runtime_config, "youtube_download_max_bytes", 8_589_934_592)
                 )
                 metadata_error = None
                 try:
