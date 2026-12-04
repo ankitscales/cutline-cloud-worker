@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Cutline Cloud PoC — Direct MP4 Preview</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0d0f14; color: #f1f3f7; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+    input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #2b303c; background: #151821; color: #fff; font-size: 14px; box-sizing: border-box; }
+    button, a.btn { display: inline-block; margin-top: 10px; padding: 9px 14px; border-radius: 8px; border: 1px solid #353b4a; background: #1d2230; color: #fff; text-decoration: none; cursor: pointer; font-size: 13px; }
+    video { width: 100%; max-height: 480px; margin-top: 18px; background: #000; border-radius: 10px; }
+    .meta { margin-top: 8px; font-size: 12px; color: #8e96a6; }
+  </style>
+</head>
+<body>
+  <h2>Cutline Cloud PoC — Direct MP4 Preview</h2>
+  <p class="meta">Paste the GitHub Release MP4 URL from your workflow summary to test direct online streaming (HTTP Range) and download without passing through your laptop backend.</p>
+  <input id="url" type="url" placeholder="https://github.com/<owner>/<repo>/releases/download/poc-.../clip.mp4" />
+  <div>
+    <button id="loadBtn">Load Preview</button>
+    <a id="dlBtn" class="btn" href="#" download style="display:none;">Download MP4</a>
+  </div>
+  <video id="player" controls preload="metadata" playsinline></video>
+  <div id="status" class="meta"></div>
+  <script>
+    const input = document.getElementById('url');
+    const player = document.getElementById('player');
+    const dlBtn = document.getElementById('dlBtn');
+    const status = document.getElementById('status');
+
+    document.getElementById('loadBtn').addEventListener('click', () => {
+      const val = input.value.trim();
+      if (!val) return;
+      player.src = val;
+      dlBtn.href = val;
+      dlBtn.style.display = 'inline-block';
+      status.textContent = 'Loading metadata from online storage...';
+    });
+
+    player.addEventListener('loadedmetadata', () => {
+      status.textContent = `Ready: ${player.videoWidth}x${player.videoHeight}, ${player.duration.toFixed(1)}s (seekable directly via CDN Range requests)`;
+    });
+    player.addEventListener('error', () => {
+      status.textContent = 'Failed to load MP4. Check that the release URL is public and valid.';
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+# Environment & secrets
+.env
+.env.*
+*.env
+*.key
+*.pem
+*cookies*
+*secret*
+*credentials*
+
+# Python & caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Working / temporary / media files
+_poc_work/
+data/
+temp/
+*.mp4
+!transitions/*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.mp3
+*.wav
+*.m4a
+*.srt
+*.ass
+*.pt
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
