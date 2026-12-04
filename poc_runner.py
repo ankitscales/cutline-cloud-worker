@@ -1,13 +1,22 @@
-"""Minimal Proof-of-Concept cloud runner for Cutline on GitHub Actions.
+"""Cloud worker runner for Cutline on GitHub Actions.
 
-Runs the exact existing SupoClips + Whisper base + local_highlights pipeline
-on a Linux runner and emits a single rendered MP4 for storage/preview testing.
+Implements an audio-first + section-download pipeline over SupoClips:
+1. Extract metadata & verify runner disk space.
+2. Download audio-only (or lowest-bitrate HLS rendition on Kick).
+3. Transcribe with cached Whisper `base` model.
+4. Select highlights with `local_highlights.py` (heuristic selector).
+5. Download ONLY the video sections surrounding selected timestamps
+   (HLS segment slicing on Twitch/Kick; section download or full fallback on YouTube).
+6. Render clips using SupoClips' reframing, face tracking, and captioning.
+7. Emit `manifest.json` with clip metadata & measured timing/byte metrics.
+8. Clean up all temporary audio/video/cache files.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -15,6 +24,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent
 WORK_DIR = ROOT_DIR / "_poc_work"
@@ -34,6 +44,10 @@ def _log(stage: str, msg: str) -> None:
 
 def _fmt_gib(num_bytes: int | float) -> str:
     return f"{num_bytes / (1024 ** 3):.2f} GiB"
+
+
+def _fmt_mib(num_bytes: int | float) -> str:
+    return f"{num_bytes / (1024 ** 2):.2f} MiB"
 
 
 def _get_max_source_bytes() -> int:
@@ -103,7 +117,6 @@ def _configure_env() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     max_source_bytes = _get_max_source_bytes()
 
-    # Force 100% local/zero-LLM SupoClips configuration
     for key in (
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -137,18 +150,54 @@ def _configure_env() -> int:
 
     if str(ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(ROOT_DIR))
+
+    if sys.platform == "win32" and "fcntl" not in sys.modules:
+        import types
+        mod = types.ModuleType("fcntl")
+        mod.LOCK_SH, mod.LOCK_EX, mod.LOCK_NB, mod.LOCK_UN = 1, 2, 4, 8
+        mod.F_SETPIPE_SZ = 1031
+        mod.flock = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+        mod.fcntl = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+        sys.modules["fcntl"] = mod
+
     return max_source_bytes
 
 
-async def run_poc(
+def _download_youtube_audio_only(url: str, dest_dir: Path, max_bytes: int) -> Path:
+    """Download audio-only track for YouTube via yt-dlp to avoid full video before transcription."""
+    import yt_dlp
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    template = str(dest_dir / "audio.%(ext)s")
+    opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": template,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": max_bytes,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+
+    files = [p for p in dest_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+    if not files:
+        raise RuntimeError("yt-dlp did not produce an audio file for YouTube.")
+    return max(files, key=lambda p: p.stat().st_size)
+
+
+async def run_job(
     url: str,
     *,
+    job_id: str | None = None,
     output_format: str = "vertical",
     caption_template: str = "default",
-    clip_length: str = "short",
+    clip_length: str = "auto",
     add_subtitles: bool = True,
-) -> Path:
+    max_clips: int = 3,
+) -> dict[str, Any]:
     max_source_bytes = _configure_env()
+    t_job_start = time.monotonic()
 
     from app.local_highlights import select_local_highlights
     from supoclip.broll import BRollSession
@@ -157,14 +206,25 @@ async def run_poc(
     from supoclip.services.video_service import VideoService
     from supoclip.stream_source import (
         PREFLIGHT_DEADLINE_SECONDS,
+        PROCESSING_OPERATION,
+        StreamSourceError,
         cleanup_stream_task,
+        download_stream_audio,
+        download_stream_sections,
         download_stream_video,
         fetch_stream_info,
     )
     from supoclip.stream_transfer import run_stream_download
     from supoclip.utils.async_helpers import run_in_thread
     from supoclip.video_utils import load_cached_transcript_data
-    from supoclip.youtube_source import ByteBudget, load_time_map, localize_segment
+    from supoclip.youtube_source import (
+        ByteBudget,
+        copy_transcript_sidecar,
+        load_time_map,
+        localize_segment,
+        materialize_clip_source,
+        restore_clip_timeline,
+    )
     from supoclip.youtube_utils import (
         async_get_youtube_video_info,
         canonical_youtube_url,
@@ -173,20 +233,42 @@ async def run_poc(
         has_verified_duration,
     )
 
-    task_id = f"poc-{uuid.uuid4().hex[:10]}"
+    task_id = job_id or f"job-{uuid.uuid4().hex[:10]}"
     clips_dir = OUTPUT_DIR / task_id
     clips_dir.mkdir(parents=True, exist_ok=True)
+    audio_path: Path | None = None
     video_path: Path | None = None
+    audio_first = False
+    section_mode = "unknown"
+
     source_type = VideoService.determine_source_type(url)
     if source_type == "video_url":
         raise ValueError("Only YouTube, Twitch VOD/clip, or Kick VOD/clip URLs are supported.")
 
-    _log("preflight", f"Detected source={source_type}")
+    _log("preflight", f"Detected source={source_type} | job_id={task_id}")
     cfg = get_config()
     canonical = url
     source_duration: float | None = None
+    source_title = f"{source_type.title()} Video"
+    thumbnail: str | None = None
+
+    metrics: dict[str, Any] = {
+        "source_type": source_type,
+        "audio_download_seconds": 0.0,
+        "audio_bytes": 0,
+        "transcribe_seconds": 0.0,
+        "highlight_seconds": 0.0,
+        "section_download_seconds": 0.0,
+        "section_bytes": 0,
+        "render_seconds": 0.0,
+        "total_seconds": 0.0,
+        "total_downloaded_bytes": 0,
+        "estimated_full_bytes": None,
+        "section_mode": "unknown",
+    }
 
     try:
+        # 1. Metadata & disk preflight
         if source_type == "youtube":
             canonical = canonical_youtube_url(url) or url
             meta = await asyncio.wait_for(
@@ -195,64 +277,99 @@ async def run_poc(
             )
             if not meta or not has_verified_duration(meta):
                 raise RuntimeError("Could not verify YouTube video duration.")
-            source_duration = float(meta["duration"])
-            _log("preflight", f"Title: {meta.get('title')} ({source_duration:.1f}s)")
         else:
             meta = await run_in_thread(fetch_stream_info, url, deadline_seconds=PREFLIGHT_DEADLINE_SECONDS)
             if not meta or not has_verified_duration(meta):
                 raise RuntimeError(f"Could not verify {source_type} duration.")
-            source_duration = float(meta["duration"])
-            _log("preflight", f"Title: {meta.get('title')} ({source_duration:.1f}s)")
+
+        source_duration = float(meta["duration"])
+        source_title = str(meta.get("title") or source_title)
+        thumbnail = meta.get("thumbnail")
+        expected_full = _extract_expected_bytes(meta)
+        metrics["estimated_full_bytes"] = expected_full
+        _log("preflight", f"Title: {source_title} ({source_duration:.1f}s)")
+        _check_disk_space(max_source_bytes, expected_full)
+
+        async def never_cancel() -> bool:
+            return False
 
         async def progress_cb(pct: int, msg: str, _status: str = "processing") -> None:
             _log("progress", f"{pct}% - {msg}")
 
-        _check_disk_space(max_source_bytes, _extract_expected_bytes(meta))
-
-        _log("download", "Downloading source video on cloud runner...")
-        if source_type == "youtube":
-            budget = ByteBudget(getattr(cfg, "youtube_download_max_bytes", max_source_bytes))
-            video_path = await VideoService.download_video(
-                canonical,
-                task_id=task_id,
-                budget=budget,
-                progress_callback=progress_cb,
-            )
+        # 2. Audio-first download
+        t_audio_start = time.monotonic()
+        _log("audio_download", f"Downloading audio-only / minimal analysis stream ({source_type})...")
+        if source_type in {"twitch", "kick"}:
+            try:
+                audio_path = await run_stream_download(
+                    download_stream_audio,
+                    canonical,
+                    source_duration,
+                    task_id,
+                    operation=PROCESSING_OPERATION,
+                    should_cancel=never_cancel,
+                )
+                audio_first = True
+            except StreamSourceError:
+                raise
+            except Exception as exc:
+                _log("audio_download", f"Audio-only stream failed ({exc}); falling back to full stream download.")
+                video_path = await run_stream_download(
+                    download_stream_video,
+                    canonical,
+                    source_duration,
+                    task_id,
+                    operation=PROCESSING_OPERATION,
+                    should_cancel=never_cancel,
+                )
+                audio_path = video_path
+                audio_first = False
         else:
-            async def never_cancel() -> bool:
-                return False
+            try:
+                audio_dir = TEMP_DIR / task_id / "yt-audio"
+                audio_path = await run_in_thread(_download_youtube_audio_only, canonical, audio_dir, max_source_bytes)
+                audio_first = True
+            except Exception as exc:
+                _log("audio_download", f"YouTube audio-only failed ({exc}); falling back to full video download.")
+                budget = ByteBudget(getattr(cfg, "youtube_download_max_bytes", max_source_bytes))
+                video_path = await VideoService.download_video(
+                    canonical, task_id=task_id, budget=budget, progress_callback=progress_cb
+                )
+                audio_path = video_path
+                audio_first = False
 
-            video_path = await run_stream_download(
-                download_stream_video,
-                canonical,
-                source_duration,
-                task_id,
-                operation="processing",
-                progress_callback=None,
-                should_cancel=never_cancel,
-            )
+        if not audio_path or not audio_path.is_file():
+            raise RuntimeError("Failed to download analysis audio.")
+        metrics["audio_download_seconds"] = round(time.monotonic() - t_audio_start, 2)
+        metrics["audio_bytes"] = audio_path.stat().st_size
+        _log(
+            "audio_download",
+            f"Analysis media ready: {_fmt_mib(metrics['audio_bytes'])} in {metrics['audio_download_seconds']}s "
+            f"(audio_first={audio_first})",
+        )
 
-        if not video_path or not video_path.is_file():
-            raise RuntimeError("Source video download failed.")
-        _log("download", f"Downloaded {video_path.stat().st_size / (1024 * 1024):.1f} MB")
-
-        _log("prepare", "Preparing source video...")
-        video_path = await VideoService.prepare_source(video_path)
-
-        _log("transcribe", "Transcribing with Whisper (base)...")
+        # 3. Transcribe with cached Whisper base model
+        t_tx_start = time.monotonic()
+        _log("transcribe", "Transcribing audio with cached Whisper (base)...")
         transcript_text = await VideoService.generate_transcript(
-            video_path,
+            audio_path,
             processing_mode="fast",
             source_url=canonical if source_type == "youtube" else None,
         )
-        transcript_data = await run_in_thread(load_cached_transcript_data, video_path)
-        _log("transcribe", f"Transcript ready ({len(transcript_text or '')} chars)")
+        transcript_data = await run_in_thread(load_cached_transcript_data, audio_path)
+        metrics["transcribe_seconds"] = round(time.monotonic() - t_tx_start, 2)
+        _log(
+            "transcribe",
+            f"Transcript ready ({len(transcript_text or '')} chars) in {metrics['transcribe_seconds']}s",
+        )
 
-        _log("analyze", "Selecting highlights with local_highlights.py...")
-        file_duration = VideoService._get_file_duration(video_path) or float(source_duration or 0.0)
+        # 4. Highlight selection using existing local heuristic selector
+        t_hl_start = time.monotonic()
+        _log("analyze", "Selecting highlights with local_highlights.py (transcript + audio energy heuristic)...")
+        file_duration = VideoService._get_file_duration(audio_path) or float(source_duration or 0.0)
         segments = await run_in_thread(
             select_local_highlights,
-            video_path=video_path,
+            video_path=audio_path,
             transcript_data=transcript_data,
             transcript_text=transcript_text or "",
             duration_seconds=file_duration,
@@ -260,37 +377,181 @@ async def run_poc(
         )
         if not segments:
             raise RuntimeError("No usable clip moments found.")
-        _log("analyze", f"Selected {len(segments)} highlight(s); rendering first clip for PoC")
+        if max_clips > 0:
+            segments = segments[:max_clips]
+        metrics["highlight_seconds"] = round(time.monotonic() - t_hl_start, 2)
+        _log("analyze", f"Selected {len(segments)} highlight(s) in {metrics['highlight_seconds']}s")
 
-        time_map = await run_in_thread(load_time_map, video_path)
-        segment = localize_segment(segments[0], time_map) if time_map else segments[0]
-        max_clip_seconds = clip_duration(clip_length).maximum
+        # 5. Section-only video download for selected timestamps
+        t_sec_start = time.monotonic()
+        if audio_first:
+            _log("section_download", f"Downloading ONLY selected video sections ({len(segments)} clip window(s))...")
+            if source_type in {"twitch", "kick"}:
+                try:
+                    video_path = await run_stream_download(
+                        download_stream_sections,
+                        canonical,
+                        segments,
+                        file_duration,
+                        task_id,
+                        operation=PROCESSING_OPERATION,
+                        should_cancel=never_cancel,
+                    )
+                    await run_in_thread(
+                        copy_transcript_sidecar,
+                        audio_path,
+                        video_path,
+                        await run_in_thread(load_time_map, video_path),
+                    )
+                    section_mode = "hls_sections"
+                except Exception as exc:
+                    _log("section_download", f"HLS section download failed ({exc}); falling back to full stream download.")
+                    video_path = await run_stream_download(
+                        download_stream_video,
+                        canonical,
+                        file_duration,
+                        task_id,
+                        operation=PROCESSING_OPERATION,
+                        should_cancel=never_cancel,
+                    )
+                    section_mode = "full_fallback"
+            else:
+                # YouTube: SupoClips' materialize_clip_source requires YOUTUBE_PROXY_URL for section slicing;
+                # without a proxy, fall back cleanly to full download and record the reason.
+                try:
+                    vid = get_youtube_video_id(canonical)
+                    if not vid:
+                        raise RuntimeError("Missing YouTube video ID")
+                    budget = ByteBudget(getattr(cfg, "youtube_download_max_bytes", max_source_bytes))
+                    video_path = await run_in_thread(
+                        materialize_clip_source,
+                        canonical,
+                        vid,
+                        segments,
+                        task_id=task_id,
+                        budget=budget,
+                        duration=file_duration,
+                        audio_path=audio_path,
+                    )
+                    section_mode = "youtube_sections"
+                except Exception as exc:
+                    _log("section_download", f"YouTube section download unavailable ({exc}); falling back to full video.")
+                    budget = ByteBudget(getattr(cfg, "youtube_download_max_bytes", max_source_bytes))
+                    video_path = await VideoService.download_video(
+                        canonical, task_id=task_id, budget=budget, progress_callback=progress_cb
+                    )
+                    section_mode = "full_fallback"
+        else:
+            section_mode = "full_fallback"
 
-        _log("render", "Rendering clip 1 with SupoClips + FFmpeg...")
-        clip_info = await VideoService.create_single_clip(
-            video_path=video_path,
-            segment=segment,
-            clip_index=0,
-            output_dir=clips_dir,
-            caption_template=caption_template,
-            output_format=output_format,
-            add_subtitles=add_subtitles,
-            max_clip_seconds=max_clip_seconds,
-            include_broll=False,
-            broll_session=BRollSession(),
+        if not video_path or not video_path.is_file():
+            raise RuntimeError("Video download failed before rendering.")
+
+        # Remove separate audio-only file once sections are ready to free disk space
+        if audio_path and audio_path != video_path and audio_path.exists():
+            try:
+                audio_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        metrics["section_download_seconds"] = round(time.monotonic() - t_sec_start, 2)
+        metrics["section_bytes"] = video_path.stat().st_size if section_mode != "full_fallback" else 0
+        metrics["total_downloaded_bytes"] = metrics["audio_bytes"] + (
+            metrics["section_bytes"] if section_mode != "full_fallback" else video_path.stat().st_size
         )
-        if not clip_info or not Path(clip_info["path"]).is_file():
-            raise RuntimeError("Clip rendering failed.")
+        metrics["section_mode"] = section_mode
+        _log(
+            "section_download",
+            f"Render source ready ({section_mode}): {_fmt_mib(video_path.stat().st_size)} "
+            f"in {metrics['section_download_seconds']}s",
+        )
 
-        out_path = Path(clip_info["path"])
-        out_size = out_path.stat().st_size
-        if out_size >= GITHUB_RELEASE_MAX_BYTES:
-            raise RuntimeError(
-                f"Rendered clip {out_path.name} is {_fmt_gib(out_size)}, which exceeds "
-                f"GitHub Releases' 2 GiB per-file limit."
+        video_path = await VideoService.prepare_source(video_path)
+
+        # 6. Render clips with SupoClips' reframing, face tracking & captions
+        t_render_start = time.monotonic()
+        time_map = await run_in_thread(load_time_map, video_path)
+        max_clip_seconds = clip_duration(clip_length).maximum
+        broll_session = BRollSession()
+        clips_meta: list[dict[str, Any]] = []
+
+        for index, segment in enumerate(segments):
+            _log("render", f"Rendering clip {index + 1} of {len(segments)}...")
+            render_segment = localize_segment(segment, time_map) if time_map else segment
+            clip_info = await VideoService.create_single_clip(
+                video_path=video_path,
+                segment=render_segment,
+                clip_index=index,
+                output_dir=clips_dir,
+                caption_template=caption_template,
+                output_format=output_format,
+                add_subtitles=add_subtitles,
+                max_clip_seconds=max_clip_seconds,
+                include_broll=False,
+                broll_session=broll_session,
             )
-        _log("render", f"Clip ready: {out_path.name} ({out_size / (1024 * 1024):.2f} MB)")
-        return out_path
+            if not clip_info or not Path(clip_info["path"]).is_file():
+                _log("render", f"Clip {index + 1} failed to render and was skipped.")
+                continue
+
+            if time_map:
+                clip_info = await run_in_thread(restore_clip_timeline, clip_info, time_map, segment)
+
+            out_path = Path(clip_info["path"])
+            out_size = out_path.stat().st_size
+            if out_size >= GITHUB_RELEASE_MAX_BYTES:
+                raise RuntimeError(
+                    f"Rendered clip {out_path.name} is {_fmt_gib(out_size)}, exceeding GitHub Releases' 2 GiB limit."
+                )
+
+            clips_meta.append(
+                {
+                    "id": uuid.uuid4().hex[:16],
+                    "clip_order": len(clips_meta) + 1,
+                    "filename": out_path.name,
+                    "size_bytes": out_size,
+                    "start_time": clip_info["start_time"],
+                    "end_time": clip_info["end_time"],
+                    "duration": round(float(clip_info["duration"]), 2),
+                    "text": clip_info.get("text", ""),
+                    "hook_title": clip_info.get("hook_title"),
+                    "reasoning": clip_info.get("reasoning", ""),
+                    "virality_score": int(clip_info.get("virality_score") or 0),
+                    "hook_score": int(clip_info.get("hook_score") or 0),
+                    "engagement_score": int(clip_info.get("engagement_score") or 0),
+                    "value_score": int(clip_info.get("value_score") or 0),
+                    "shareability_score": int(clip_info.get("shareability_score") or 0),
+                }
+            )
+            _log("render", f"Clip {index + 1} ready: {out_path.name} ({_fmt_mib(out_size)})")
+
+        if not clips_meta:
+            raise RuntimeError("All selected clips failed to render.")
+
+        metrics["render_seconds"] = round(time.monotonic() - t_render_start, 2)
+        metrics["total_seconds"] = round(time.monotonic() - t_job_start, 2)
+
+        manifest = {
+            "job_id": task_id,
+            "source_type": source_type,
+            "source_title": source_title,
+            "source_duration": source_duration,
+            "thumbnail": thumbnail,
+            "clips": clips_meta,
+            "metrics": metrics,
+        }
+        manifest_path = clips_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        _log(
+            "metrics",
+            f"Done in {metrics['total_seconds']}s | audio={metrics['audio_download_seconds']}s "
+            f"({_fmt_mib(metrics['audio_bytes'])}), tx={metrics['transcribe_seconds']}s, "
+            f"hl={metrics['highlight_seconds']}s, sections={metrics['section_download_seconds']}s "
+            f"({_fmt_mib(metrics['section_bytes'])}), render={metrics['render_seconds']}s, "
+            f"total_dl={_fmt_mib(metrics['total_downloaded_bytes'])}",
+        )
+        return {"clips_dir": str(clips_dir), "manifest_path": str(manifest_path), "manifest": manifest}
     finally:
         try:
             if source_type == "youtube" and video_path is not None:
@@ -298,36 +559,40 @@ async def run_poc(
                 if vid:
                     cleanup_downloaded_files(vid, source_path=video_path)
             elif source_type in {"twitch", "kick"}:
-                cleanup_stream_task(task_id)
+                cleanup_stream_task(task_id, operation=PROCESSING_OPERATION)
         except Exception:
             pass
         shutil.rmtree(TEMP_DIR, ignore_errors=True)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Cutline Cloud Worker PoC")
+    parser = argparse.ArgumentParser(description="Cutline Cloud Worker")
     parser.add_argument("--url", required=True, help="YouTube, Twitch, or Kick video URL")
+    parser.add_argument("--job-id", default="", help="Optional Cutline job ID")
     parser.add_argument("--output-format", default="vertical", choices=["vertical", "original"])
     parser.add_argument("--caption-template", default="default")
-    parser.add_argument("--clip-length", default="short")
+    parser.add_argument("--clip-length", default="auto")
+    parser.add_argument("--max-clips", type=int, default=3)
     parser.add_argument("--no-subtitles", action="store_true")
     args = parser.parse_args()
 
-    clip_path = asyncio.run(
-        run_poc(
+    result = asyncio.run(
+        run_job(
             args.url,
+            job_id=args.job_id.strip() or None,
             output_format=args.output_format,
             caption_template=args.caption_template,
             clip_length=args.clip_length,
             add_subtitles=not args.no_subtitles,
+            max_clips=args.max_clips,
         )
     )
 
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as fh:
-            fh.write(f"clip_path={clip_path}\n")
-            fh.write(f"clip_filename={clip_path.name}\n")
+            fh.write(f"clips_dir={result['clips_dir']}\n")
+            fh.write(f"manifest_path={result['manifest_path']}\n")
     return 0
 
 
