@@ -249,22 +249,9 @@ def _configure_env() -> int:
     os.environ["YOUTUBE_DOWNLOAD_MAX_BYTES"] = str(max_source_bytes)
     os.environ["TEMP_DIR"] = str(TEMP_DIR)
     os.environ["OUTPUT_DIR"] = str(OUTPUT_DIR)
-
-    cpu_count = os.cpu_count() or 1
-    if sys.platform == "win32":
-        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-        os.environ.setdefault("OMP_NUM_THREADS", "1")
-    else:
-        threads = str(max(1, cpu_count))
-        os.environ["OMP_NUM_THREADS"] = threads
-        os.environ["OPENBLAS_NUM_THREADS"] = threads
-        os.environ["MKL_NUM_THREADS"] = threads
-        try:
-            import torch
-
-            torch.set_num_threads(max(1, cpu_count))
-        except Exception:
-            pass
+    # Keep single-thread BLAS/OMP: 4-thread OpenMP/OpenBLAS regressed Whisper base (941s vs 589s)
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
 
     if str(ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(ROOT_DIR))

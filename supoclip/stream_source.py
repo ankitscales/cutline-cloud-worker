@@ -510,7 +510,7 @@ def _ydl_options(provider, output, *, audio=False, ranges=None, session=None, so
         "max_filesize": c.youtube_download_max_bytes,
         "external_downloader": {"default": "native"},
         "hls_prefer_native": True,
-        "concurrent_fragment_downloads": 1,
+        "concurrent_fragment_downloads": 4,
         "skip_unavailable_fragments": False,
         # yt-dlp's HLS downloader may otherwise delegate unsupported manifests
         # to ffmpeg, bypassing response accounting and cooperative cancellation.
