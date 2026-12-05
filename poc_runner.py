@@ -647,49 +647,58 @@ async def run_job(
 
         video_path = await VideoService.prepare_source(video_path)
 
-        # 6. Render clips with SupoClips' reframing, face tracking & captions
+        # 6. Render clips in parallel (up to 2 concurrent) with SupoClips' reframing, face tracking & captions
         t_render_start = time.monotonic()
         time_map = await run_in_thread(load_time_map, video_path)
         max_clip_seconds = clip_duration(clip_length).maximum
         broll_session = BRollSession()
-        clips_meta: list[dict[str, Any]] = []
+        render_sem = asyncio.Semaphore(2)
+        completed_renders = 0
 
-        for index, segment in enumerate(segments):
-            render_msg = f"Rendering clip {index + 1} of {len(segments)}..."
-            _log("render", render_msg)
-            render_pct = 75 + int(((index + 0.2) / max(1, len(segments))) * 18)
-            publisher.update("rendering", render_pct, render_msg, log_message=render_msg, force_sync=True)
-            render_segment = localize_segment(segment, time_map) if time_map else segment
-            clip_info = await VideoService.create_single_clip(
-                video_path=video_path,
-                segment=render_segment,
-                clip_index=index,
-                output_dir=clips_dir,
-                caption_template=caption_template,
-                output_format=output_format,
-                add_subtitles=add_subtitles,
-                max_clip_seconds=max_clip_seconds,
-                include_broll=False,
-                broll_session=broll_session,
-            )
-            if not clip_info or not Path(clip_info["path"]).is_file():
-                _log("render", f"Clip {index + 1} failed to render and was skipped.")
-                continue
+        async def _render_one(index: int, segment: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal completed_renders
+            async with render_sem:
+                render_msg = f"Rendering clip {index + 1} of {len(segments)}..."
+                _log("render", render_msg)
+                render_pct = 75 + int(((index + 0.2) / max(1, len(segments))) * 18)
+                publisher.update("rendering", render_pct, render_msg, log_message=render_msg, force_sync=True)
 
-            if time_map:
-                clip_info = await run_in_thread(restore_clip_timeline, clip_info, time_map, segment)
-
-            out_path = Path(clip_info["path"])
-            out_size = out_path.stat().st_size
-            if out_size >= GITHUB_RELEASE_MAX_BYTES:
-                raise RuntimeError(
-                    f"Rendered clip {out_path.name} is {_fmt_gib(out_size)}, exceeding GitHub Releases' 2 GiB limit."
+                render_segment = localize_segment(segment, time_map) if time_map else segment
+                clip_info = await VideoService.create_single_clip(
+                    video_path=video_path,
+                    segment=render_segment,
+                    clip_index=index,
+                    output_dir=clips_dir,
+                    caption_template=caption_template,
+                    output_format=output_format,
+                    add_subtitles=add_subtitles,
+                    max_clip_seconds=max_clip_seconds,
+                    include_broll=False,
+                    broll_session=broll_session,
                 )
+                if not clip_info or not Path(clip_info["path"]).is_file():
+                    _log("render", f"Clip {index + 1} failed to render and was skipped.")
+                    return None
 
-            clips_meta.append(
-                {
+                if time_map:
+                    clip_info = await run_in_thread(restore_clip_timeline, clip_info, time_map, segment)
+
+                out_path = Path(clip_info["path"])
+                out_size = out_path.stat().st_size
+                if out_size >= GITHUB_RELEASE_MAX_BYTES:
+                    raise RuntimeError(
+                        f"Rendered clip {out_path.name} is {_fmt_gib(out_size)}, exceeding GitHub Releases' 2 GiB limit."
+                    )
+
+                completed_renders += 1
+                done_clip_msg = f"Clip {index + 1} of {len(segments)} ready: {out_path.name} ({_fmt_mib(out_size)})"
+                _log("render", done_clip_msg)
+                done_pct = 75 + int((completed_renders / max(1, len(segments))) * 18)
+                publisher.update("rendering", done_pct, done_clip_msg, log_message=done_clip_msg, force_sync=True)
+
+                return {
                     "id": uuid.uuid4().hex[:16],
-                    "clip_order": len(clips_meta) + 1,
+                    "clip_order": index + 1,
                     "filename": out_path.name,
                     "size_bytes": out_size,
                     "start_time": clip_info["start_time"],
@@ -704,11 +713,11 @@ async def run_job(
                     "value_score": int(clip_info.get("value_score") or 0),
                     "shareability_score": int(clip_info.get("shareability_score") or 0),
                 }
-            )
-            done_clip_msg = f"Clip {index + 1} of {len(segments)} ready: {out_path.name} ({_fmt_mib(out_size)})"
-            _log("render", done_clip_msg)
-            done_pct = 75 + int(((index + 1) / max(1, len(segments))) * 18)
-            publisher.update("rendering", done_pct, done_clip_msg, log_message=done_clip_msg, force_sync=True)
+
+        rendered_results = await asyncio.gather(*[_render_one(i, seg) for i, seg in enumerate(segments)])
+        clips_meta = [r for r in rendered_results if r is not None]
+        for order, rec in enumerate(clips_meta, start=1):
+            rec["clip_order"] = order
 
         if not clips_meta:
             raise RuntimeError("All selected clips failed to render.")

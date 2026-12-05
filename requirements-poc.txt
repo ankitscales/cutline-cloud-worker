@@ -12,6 +12,7 @@ requests>=2.32.0
 srt>=3.5.3
 srt-equalizer>=0.1.10
 openai-whisper>=20250625
+faster-whisper>=1.1.0
 assemblyai>=0.35.0
 apify-client>=1.8.1
 sqlalchemy>=2.0.25

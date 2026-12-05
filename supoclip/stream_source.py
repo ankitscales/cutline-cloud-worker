@@ -70,7 +70,7 @@ _STATE_TTL_SECONDS = 6 * 3600.0
 _SECTION_TOLERANCE_SECONDS = 1.0
 # Selected sections of an HLS VOD are fetched fragment by fragment, a few at a
 # time: one proxied connection runs at ~1 MiB/s, slower than 1080p60 plays.
-_HLS_SECTION_WORKERS = 4
+_HLS_SECTION_WORKERS = 6
 _HLS_FRAGMENT_ATTEMPTS = 3
 _HLS_CHUNK_BYTES = 1024 * 1024
 # Actor media URLs are signed and expire; an old preflight result (e.g. a manual

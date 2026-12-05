@@ -59,25 +59,28 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
 
-      - name: Cache pip packages
+      - name: Cache Python virtualenv
+        id: cache_venv
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-poc-${{ hashFiles('requirements-poc.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-poc-
+          path: .venv
+          key: ${{ runner.os }}-venv-poc-${{ hashFiles('requirements-poc.txt') }}
 
-      - name: Install Python dependencies (CPU PyTorch + SupoClips)
+      - name: Install Python dependencies (CPU PyTorch + Faster-Whisper + SupoClips)
+        if: steps.cache_venv.outputs.cache-hit != 'true'
         run: |
-          python -m pip install --upgrade pip
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install -r requirements-poc.txt
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch
+          .venv/bin/pip install -r requirements-poc.txt
 
-      - name: Cache Whisper base model
+      - name: Cache Whisper base models
         uses: actions/cache@v4
         with:
-          path: ~/.cache/whisper
-          key: whisper-base-v1
+          path: |
+            ~/.cache/whisper
+            ~/.cache/huggingface
+          key: whisper-base-all-v1
 
       - name: Initialize live status release
         env:
@@ -94,10 +97,13 @@ jobs:
         env:
           CUTLINE_MAX_SOURCE_BYTES: "8589934592"
           CUTLINE_RELEASE_TAG: "job-${{ inputs.job_id || github.run_id }}"
+          CUTLINE_WHISPER_ENGINE: "auto"
+          CUTLINE_WHISPER_THREADS: "4"
+          FINAL_VIDEO_PRESET: "superfast"
           GH_TOKEN: ${{ github.token }}
         run: |
           df -h
-          python poc_runner.py \
+          .venv/bin/python poc_runner.py \
             --url "${{ inputs.video_url }}" \
             --job-id "${{ inputs.job_id }}" \
             --output-format "${{ inputs.output_format }}" \

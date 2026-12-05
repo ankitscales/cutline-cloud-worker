@@ -572,6 +572,64 @@ def _soniox_result_to_transcript_data(
     }
 
 
+_FASTER_WHISPER_CACHE: Dict[str, Any] = {}
+
+
+def _get_faster_whisper_model(model_name: str = "base"):
+    from faster_whisper import WhisperModel
+
+    cpu_threads = max(1, min(4, int(os.getenv("CUTLINE_WHISPER_THREADS") or os.cpu_count() or 4)))
+    key = f"{model_name}:int8:{cpu_threads}"
+    if key not in _FASTER_WHISPER_CACHE:
+        logger.info("Loading Faster-Whisper model: %s (int8, cpu_threads=%d)", model_name, cpu_threads)
+        _FASTER_WHISPER_CACHE[key] = WhisperModel(
+            model_name,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=cpu_threads,
+        )
+    return _FASTER_WHISPER_CACHE[key]
+
+
+def _transcribe_with_faster_whisper(audio_path: Path, model_name: str, whisper_language: Optional[str]) -> Dict[str, Any]:
+    model = _get_faster_whisper_model(model_name)
+    segments_iter, info = model.transcribe(
+        str(audio_path),
+        word_timestamps=True,
+        language=whisper_language,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
+    )
+    segments_out: List[Dict[str, Any]] = []
+    texts: List[str] = []
+    for seg in segments_iter:
+        seg_text = (seg.text or "").strip()
+        if seg_text:
+            texts.append(seg_text)
+        words_out = [
+            {
+                "word": w.word,
+                "start": float(w.start),
+                "end": float(w.end),
+                "probability": float(getattr(w, "probability", 1.0) or 1.0),
+            }
+            for w in (seg.words or [])
+        ]
+        segments_out.append(
+            {
+                "text": seg.text or "",
+                "start": float(seg.start),
+                "end": float(seg.end),
+                "words": words_out,
+            }
+        )
+    return {
+        "text": " ".join(texts),
+        "language": getattr(info, "language", whisper_language or "en"),
+        "segments": segments_out,
+    }
+
+
 def _get_whisper_model(model_name: str = "base"):
     """Load and cache a Whisper model by name."""
     if not _WHISPER_AVAILABLE:
@@ -587,14 +645,25 @@ def _get_whisper_model(model_name: str = "base"):
 def transcribe_with_whisper(
     video_path: Path, model_name: str = "base", language: Optional[str] = None
 ) -> Dict[str, Any]:
-    """Transcribe video using local Whisper with word-level timestamps.
-
-    ``language`` None lets Whisper detect it; AssemblyAI-style codes such as
-    ``en_us`` are reduced to the ISO 639-1 base Whisper expects.
-    """
+    """Transcribe video using Faster-Whisper INT8 (with openai-whisper fallback)."""
     audio_path = _prepare_audio_for_transcription(video_path)
-    model = _get_whisper_model(model_name)
     whisper_language = language.split("_", 1)[0] if language else None
+    engine = (os.getenv("CUTLINE_WHISPER_ENGINE") or "auto").strip().lower()
+
+    if engine in ("auto", "faster", "faster-whisper"):
+        try:
+            logger.info(
+                "Starting Faster-Whisper INT8 transcription: %s (language: %s)",
+                model_name,
+                whisper_language or "auto",
+            )
+            return _transcribe_with_faster_whisper(audio_path, model_name, whisper_language)
+        except Exception as exc:
+            if engine in ("faster", "faster-whisper"):
+                raise
+            logger.warning("Faster-Whisper unavailable (%s); falling back to openai-whisper", exc)
+
+    model = _get_whisper_model(model_name)
     logger.info(
         "Starting Whisper transcription with model: %s (language: %s)",
         model_name,
