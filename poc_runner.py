@@ -248,8 +248,23 @@ def _configure_env() -> int:
     os.environ["YOUTUBE_DOWNLOAD_MAX_BYTES"] = str(max_source_bytes)
     os.environ["TEMP_DIR"] = str(TEMP_DIR)
     os.environ["OUTPUT_DIR"] = str(OUTPUT_DIR)
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+    cpu_count = os.cpu_count() or 1
+    if sys.platform == "win32":
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+    else:
+        threads = str(max(1, cpu_count))
+        os.environ["OMP_NUM_THREADS"] = threads
+        os.environ["OPENBLAS_NUM_THREADS"] = threads
+        os.environ["MKL_NUM_THREADS"] = threads
+        try:
+            import torch
+
+            torch.set_num_threads(max(1, cpu_count))
+            torch.set_num_interop_threads(min(2, max(1, cpu_count)))
+        except Exception:
+            pass
 
     if str(ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(ROOT_DIR))
@@ -381,7 +396,7 @@ async def run_job(
     if source_type == "video_url":
         raise ValueError("Only YouTube, Twitch VOD/clip, or Kick VOD/clip URLs are supported.")
 
-    _log("preflight", f"Detected source={source_type} | job_id={task_id}")
+    _log("preflight", f"Detected source={source_type} | job_id={task_id} | cpu_threads={os.environ.get('OMP_NUM_THREADS', '1')}")
     cfg = get_config()
     canonical = url
     source_duration: float | None = None
@@ -390,6 +405,7 @@ async def run_job(
 
     metrics: dict[str, Any] = {
         "source_type": source_type,
+        "cpu_threads": int(os.environ.get("OMP_NUM_THREADS") or 1),
         "audio_download_seconds": 0.0,
         "audio_bytes": 0,
         "transcribe_seconds": 0.0,
