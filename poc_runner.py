@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -262,7 +263,6 @@ def _configure_env() -> int:
             import torch
 
             torch.set_num_threads(max(1, cpu_count))
-            torch.set_num_interop_threads(min(2, max(1, cpu_count)))
         except Exception:
             pass
 
@@ -766,6 +766,10 @@ async def run_job(
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
     parser = argparse.ArgumentParser(description="Cutline Cloud Worker")
     parser.add_argument("--url", required=True, help="YouTube, Twitch, or Kick video URL")
     parser.add_argument("--job-id", default="", help="Optional Cutline job ID")
