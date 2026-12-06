@@ -1,4 +1,9 @@
-"""Fast local transcript + audio highlight selector (zero-LLM, zero-API)."""
+"""Multi-signal local transcript + audio highlight selector (zero-LLM, zero-API).
+
+Prioritizes transcript semantics (sentence boundaries, hooks, questions,
+reactions, storytelling density, and payoff endings), boosted by FFmpeg RMS
+audio energy and dynamic contrast.
+"""
 
 from __future__ import annotations
 
@@ -49,6 +54,64 @@ _HOOK_WORDS = frozenset(
         "learn",
         "money",
         "time",
+        "imagine",
+        "remember",
+        "listen",
+        "watch",
+        "first",
+        "million",
+        "story",
+    }
+)
+
+_REACTION_WORDS = frozenset(
+    {
+        "bro",
+        "dude",
+        "man",
+        "omg",
+        "wtf",
+        "what",
+        "wait",
+        "no",
+        "way",
+        "insane",
+        "crazy",
+        "unbelievable",
+        "seriously",
+        "hilarious",
+        "funny",
+        "dead",
+        "cooked",
+        "won",
+        "win",
+        "lost",
+        "clutch",
+        "finally",
+        "literally",
+        "actually",
+        "shocked",
+        "wow",
+        "yo",
+    }
+)
+
+_WEAK_OPENERS = frozenset(
+    {
+        "and",
+        "but",
+        "so",
+        "or",
+        "because",
+        "then",
+        "uh",
+        "um",
+        "yeah",
+        "okay",
+        "ok",
+        "anyway",
+        "anyways",
+        "mean",
     }
 )
 
@@ -127,7 +190,7 @@ def _extract_audio_energy_per_second(video_path: Path) -> list[float]:
                 "pipe:1",
             ],
             capture_output=True,
-            timeout=30,
+            timeout=45,
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout:
@@ -149,6 +212,34 @@ def _extract_audio_energy_per_second(video_path: Path) -> list[float]:
         return []
 
 
+def _merge_fragmented_utterances(raw: list[_Utterance]) -> list[_Utterance]:
+    """Merge mid-sentence fragments across short pauses (<0.45s) into complete thoughts."""
+    if len(raw) <= 1:
+        return raw
+
+    merged: list[_Utterance] = [raw[0]]
+    for cur in raw[1:]:
+        prev = merged[-1]
+        gap = cur.start - prev.end
+        prev_ends_sentence = prev.text.rstrip().endswith((".", "?", "!"))
+        if not prev_ends_sentence and 0.0 <= gap <= 0.45 and (prev.word_count + cur.word_count) <= 28:
+            combined_text = f"{prev.text} {cur.text}".strip()
+            total_wc = prev.word_count + cur.word_count
+            weighted_conf = (
+                (prev.avg_confidence * prev.word_count + cur.avg_confidence * cur.word_count) / max(1, total_wc)
+            )
+            merged[-1] = _Utterance(
+                start=prev.start,
+                end=max(prev.end, cur.end),
+                text=combined_text,
+                word_count=total_wc,
+                avg_confidence=weighted_conf,
+            )
+        else:
+            merged.append(cur)
+    return merged
+
+
 def _extract_utterances(transcript_data: Optional[dict[str, Any]]) -> list[_Utterance]:
     """Build clean sentence/utterance units in seconds from cached transcript data."""
     if not isinstance(transcript_data, dict):
@@ -159,7 +250,7 @@ def _extract_utterances(transcript_data: Optional[dict[str, Any]]) -> list[_Utte
 
     if raw_utterances:
         for item in raw_utterances:
-            text = (item.get("text") or "").strip()
+            text = re.sub(r"\s+", " ", (item.get("text") or "")).strip()
             if not text:
                 continue
             start = float(item.get("start") or 0.0) / 1000.0
@@ -172,9 +263,9 @@ def _extract_utterances(transcript_data: Optional[dict[str, Any]]) -> list[_Utte
             wc = max(len(words), len(text.split()))
             utterances.append(_Utterance(start=start, end=end, text=text, word_count=wc, avg_confidence=avg_conf))
         if utterances:
-            return utterances
+            return _merge_fragmented_utterances(utterances)
 
-    # Fallback: group word timings by sentence punctuation or >0.7s pauses
+    # Fallback: group word timings by sentence punctuation or >0.65s pauses
     words = transcript_data.get("words") or []
     if not words:
         return []
@@ -211,7 +302,7 @@ def _extract_utterances(transcript_data: Optional[dict[str, Any]]) -> list[_Utte
         w_end = float(w.get("end") or 0.0) / 1000.0
         if seg_start is None:
             seg_start = w_start
-        elif prev_end is not None and (w_start - prev_end) > 0.75:
+        elif prev_end is not None and (w_start - prev_end) > 0.65:
             _flush()
             seg_start = w_start
 
@@ -223,22 +314,29 @@ def _extract_utterances(transcript_data: Optional[dict[str, Any]]) -> list[_Utte
             _flush()
 
     _flush()
-    return utterances
+    return _merge_fragmented_utterances(utterances)
 
 
-def _window_audio_stats(energy: list[float], start: float, end: float) -> tuple[float, float]:
-    """Return (mean_energy, peak_contrast) in [0..1] for [start, end]."""
+def _window_audio_stats(energy: list[float], start: float, end: float) -> tuple[float, float, float]:
+    """Return (mean_energy, peak_contrast, second_half_lift) in [0..1] for [start, end]."""
     if not energy:
-        return 0.5, 0.35
+        return 0.5, 0.35, 0.0
     i0 = max(0, int(math.floor(start)))
     i1 = min(len(energy), int(math.ceil(end)))
     if i1 <= i0:
-        return 0.5, 0.35
+        return 0.5, 0.35, 0.0
     slice_e = energy[i0:i1]
     mean_e = sum(slice_e) / len(slice_e)
     peak_e = max(slice_e)
     contrast = max(0.0, peak_e - mean_e)
-    return mean_e, contrast
+    mid = len(slice_e) // 2
+    if mid > 0 and len(slice_e) > mid:
+        first_mean = sum(slice_e[:mid]) / mid
+        second_mean = sum(slice_e[mid:]) / (len(slice_e) - mid)
+        lift = max(0.0, min(1.0, (second_mean - first_mean) * 2.5))
+    else:
+        lift = 0.0
+    return mean_e, contrast, lift
 
 
 def _make_title(utterances: list[_Utterance], fallback_index: int) -> str:
@@ -246,7 +344,6 @@ def _make_title(utterances: list[_Utterance], fallback_index: int) -> str:
     if not utterances:
         return f"Highlight Clip {fallback_index}"
 
-    # Prefer an opening or early question / punchy sentence (4-12 words)
     best_line = utterances[0].text
     for utt in utterances[:4]:
         words = utt.text.split()
@@ -283,65 +380,106 @@ def _score_candidate(
     energy: list[float],
     total_duration: float,
 ) -> dict[str, Any]:
-    """Compute local engagement/hook/audio scores (0..100) for a candidate window."""
+    """Compute multi-signal highlight scores (0..100) for a candidate window."""
     dur = max(1.0, end - start)
     text = " ".join(u.text for u in utterances).strip()
     words = text.split()
     wc = len(words)
     wps = wc / dur
 
-    # Speech pacing: ~2.2 - 3.6 words/sec is lively conversational delivery
-    if wps <= 0.4:
-        pacing_norm = 0.15
-    elif wps < 2.2:
-        pacing_norm = 0.35 + 0.55 * (wps / 2.2)
-    elif wps <= 3.8:
-        pacing_norm = 0.92 + 0.08 * (1.0 - abs(wps - 3.0) / 0.8)
+    # 1. Speech pacing & dead-air rejection
+    speech_time = sum(max(0.05, u.end - u.start) for u in utterances)
+    speech_ratio = min(1.0, speech_time / dur)
+    if wps <= 0.5 or speech_ratio < 0.35:
+        pacing_norm = 0.12
+    elif wps < 2.1:
+        pacing_norm = 0.35 + 0.52 * (wps / 2.1)
+    elif wps <= 3.9:
+        pacing_norm = 0.90 + 0.10 * (1.0 - abs(wps - 3.0) / 0.9)
     else:
-        pacing_norm = max(0.65, 1.0 - (wps - 3.8) * 0.15)
+        pacing_norm = max(0.65, 1.0 - (wps - 3.9) * 0.15)
+    if speech_ratio < 0.55:
+        pacing_norm *= 0.72
 
-    # Opening hook cues (first 2 utterances) + questions/exclamations
+    # 2. Opening hook + sentence completeness
     opening_text = " ".join(u.text for u in utterances[:2]).lower()
     opening_tokens = set(re.findall(r"[a-z0-9']+", opening_text))
+    first_word = re.sub(r"[^a-z0-9']", "", words[0].lower()) if words else ""
+    weak_start_penalty = 0.14 if first_word in _WEAK_OPENERS else 0.0
+
     hook_hits = len(opening_tokens & _HOOK_WORDS)
     questions = text.count("?")
     exclamations = text.count("!")
     has_numbers = bool(re.search(r"\b\d+\b", opening_text))
 
-    hook_raw = 0.38 + min(0.28, hook_hits * 0.09) + min(0.20, (questions + exclamations) * 0.08) + (0.08 if has_numbers else 0.0)
-    hook_norm = min(1.0, hook_raw)
+    hook_raw = (
+        0.38
+        + min(0.26, hook_hits * 0.085)
+        + min(0.22, (questions + exclamations) * 0.075)
+        + (0.08 if has_numbers else 0.0)
+        - weak_start_penalty
+    )
+    hook_norm = max(0.15, min(1.0, hook_raw))
 
-    # Audio energy & dynamic range
-    mean_e, contrast_e = _window_audio_stats(energy, start, end)
-    audio_norm = min(1.0, 0.65 * mean_e + 0.35 * min(1.0, contrast_e * 2.0))
+    # 3. Reactions, storytelling density & payoff ending
+    all_tokens = re.findall(r"[a-z0-9']+", text.lower())
+    content_tokens = [t for t in all_tokens if t not in _STOPWORDS and len(t) > 2]
+    vocab_richness = len(set(content_tokens)) / max(1, len(content_tokens)) if content_tokens else 0.3
+    reaction_hits = len(set(all_tokens) & _REACTION_WORDS)
 
-    # Whisper confidence
+    tail_text = " ".join(u.text for u in utterances[-2:]).strip()
+    clean_ending_bonus = 0.08 if tail_text.endswith((".", "?", "!")) else -0.06
+    payoff_text_bonus = 0.07 if ("!" in tail_text or "?" in tail_text) else 0.0
+
+    # 4. Audio energy & payoff lift
+    mean_e, contrast_e, lift_e = _window_audio_stats(energy, start, end)
+    audio_norm = min(1.0, 0.55 * mean_e + 0.30 * min(1.0, contrast_e * 2.0) + 0.15 * lift_e)
+
+    # 5. Whisper confidence
     avg_conf = sum(u.avg_confidence for u in utterances) / len(utterances) if utterances else 0.75
     conf_norm = max(0.3, min(1.0, avg_conf))
 
-    # Slight preference for avoiding the very end credits if long video
-    pos_bonus = 0.04 if (total_duration > 90 and 0.05 * total_duration <= start <= 0.85 * total_duration) else 0.0
-
-    combined = min(
-        0.98,
-        0.34 * pacing_norm + 0.30 * hook_norm + 0.24 * audio_norm + 0.12 * conf_norm + pos_bonus,
+    story_norm = min(
+        1.0,
+        0.42 * vocab_richness
+        + min(0.30, reaction_hits * 0.07)
+        + (0.14 if questions > 0 and len(utterances) >= 3 else 0.0)
+        + clean_ending_bonus
+        + payoff_text_bonus,
     )
 
-    virality = max(45, min(97, int(round(combined * 100))))
-    hook_score = max(40, min(98, int(round(hook_norm * 100))))
-    engagement_score = max(40, min(98, int(round(pacing_norm * 100))))
-    value_score = max(40, min(98, int(round((0.5 * audio_norm + 0.5 * conf_norm) * 100))))
-    shareability_score = max(40, min(98, int(round((0.5 * hook_norm + 0.5 * audio_norm) * 100))))
+    pos_bonus = 0.03 if (total_duration > 90 and 0.04 * total_duration <= start <= 0.88 * total_duration) else 0.0
+
+    combined = max(
+        0.20,
+        min(
+            0.98,
+            0.28 * pacing_norm
+            + 0.27 * hook_norm
+            + 0.20 * story_norm
+            + 0.17 * audio_norm
+            + 0.08 * conf_norm
+            + pos_bonus,
+        ),
+    )
+
+    virality = max(40, min(97, int(round(combined * 100))))
+    hook_score = max(35, min(98, int(round(hook_norm * 100))))
+    engagement_score = max(35, min(98, int(round((0.55 * pacing_norm + 0.45 * story_norm) * 100))))
+    value_score = max(35, min(98, int(round((0.5 * story_norm + 0.5 * conf_norm) * 100))))
+    shareability_score = max(35, min(98, int(round((0.5 * hook_norm + 0.5 * audio_norm) * 100))))
 
     reasons: list[str] = []
     if hook_hits > 0 or questions > 0:
         reasons.append("Strong opening hook")
-    if wps >= 2.1:
+    if reaction_hits >= 2 or exclamations > 0:
+        reasons.append("High reaction / payoff")
+    if wps >= 2.1 and speech_ratio >= 0.65:
         reasons.append(f"Lively pacing ({wps:.1f} words/s)")
     if mean_e >= 0.55 or contrast_e >= 0.28:
-        reasons.append("High vocal energy")
+        reasons.append("Vocal energy peak")
     if not reasons:
-        reasons.append("Clean self-contained segment")
+        reasons.append("Clean self-contained moment")
 
     return {
         "virality_score": virality,
@@ -362,7 +500,7 @@ def select_local_highlights(
     clip_length: str = "auto",
     max_clips: int = 5,
 ) -> list[dict[str, Any]]:
-    """Select ranked, non-overlapping highlight segments using local transcript + audio analysis."""
+    """Select ranked, non-overlapping highlight segments using multi-signal local analysis."""
     bounds = clip_duration(clip_length)
     min_dur = float(bounds.minimum)
     max_dur = float(bounds.maximum)
@@ -372,7 +510,6 @@ def select_local_highlights(
     energy = _extract_audio_energy_per_second(video_path)
     utterances = _extract_utterances(transcript_data)
 
-    # Determine effective video duration
     effective_dur = float(duration_seconds or 0.0)
     if effective_dur <= 0 and energy:
         effective_dur = float(len(energy))
@@ -381,19 +518,22 @@ def select_local_highlights(
     if effective_dur <= 0:
         raise RuntimeError("Could not determine video duration for local highlight selection.")
 
-    # Very short video: return a single clean clip of the whole video
     if effective_dur <= max(min_dur + 3.0, 20.0):
         start_s = 0.0
         end_s = max(3.0, min(effective_dur, max_dur))
         text = " ".join(u.text for u in utterances).strip() or transcript_text.strip()
-        scores = _score_candidate(utterances, start_s, end_s, energy, effective_dur) if utterances else {
-            "virality_score": 78,
-            "hook_score": 75,
-            "engagement_score": 78,
-            "value_score": 76,
-            "shareability_score": 75,
-            "reasoning": "Full short-form video",
-        }
+        scores = (
+            _score_candidate(utterances, start_s, end_s, energy, effective_dur)
+            if utterances
+            else {
+                "virality_score": 78,
+                "hook_score": 75,
+                "engagement_score": 78,
+                "value_score": 76,
+                "shareability_score": 75,
+                "reasoning": "Full short-form video",
+            }
+        )
         return [
             {
                 "start_time": format_timestamp(start_s),
@@ -412,7 +552,6 @@ def select_local_highlights(
         n_utt = len(utterances)
         for i in range(n_utt):
             start_s = utterances[i].start
-            # Skip tiny trailing tail that can't reach min_dur
             if effective_dur - start_s < min_dur * 0.8:
                 break
 
@@ -426,7 +565,6 @@ def select_local_highlights(
                 window_utts.append(utterances[j])
                 j += 1
                 if cand_dur >= ideal_min:
-                    # Record a candidate at ideal_min..ideal_max boundaries
                     if cand_dur <= max_dur:
                         end_s = cand_end
                         text = " ".join(u.text for u in window_utts).strip()
@@ -444,7 +582,6 @@ def select_local_highlights(
                     if cand_dur >= ideal_max:
                         break
 
-            # If we exited without reaching ideal_min (e.g. near end of video) but reached min_dur
             if window_utts:
                 end_s = window_utts[-1].end
                 dur = end_s - start_s
@@ -462,14 +599,13 @@ def select_local_highlights(
                         }
                     )
 
-    # Fallback if no timed utterances or no valid utterance windows (e.g., music/no-speech)
     if not candidates:
         step = max(ideal_min, min(ideal_max, effective_dur / target_clips))
         cursor = 0.0
         idx = 1
         while cursor + min_dur <= effective_dur and len(candidates) < target_clips * 2:
             end_s = min(effective_dur, cursor + step)
-            mean_e, contrast_e = _window_audio_stats(energy, cursor, end_s)
+            mean_e, contrast_e, _ = _window_audio_stats(energy, cursor, end_s)
             score = max(55, min(92, int(round((0.55 + 0.35 * mean_e + 0.1 * contrast_e) * 100))))
             candidates.append(
                 {
@@ -490,10 +626,9 @@ def select_local_highlights(
             cursor = end_s + 2.0
             idx += 1
 
-    # Rank by score descending and greedily pick non-overlapping, non-repetitive clips
     candidates.sort(key=lambda c: c["virality_score"], reverse=True)
     selected: list[dict[str, Any]] = []
-    min_gap = 2.0
+    min_gap = 45.0 if effective_dur > 600 else 2.0
 
     for cand in candidates:
         if len(selected) >= target_clips:
@@ -504,10 +639,34 @@ def select_local_highlights(
         )
         if overlaps:
             continue
-        repetitive = any(_jaccard(cand["tokens"], s["tokens"]) > 0.65 for s in selected if cand["tokens"] and s["tokens"])
+        repetitive = any(
+            _jaccard(cand["tokens"], s["tokens"]) > 0.60
+            for s in selected
+            if cand["tokens"] and s["tokens"]
+        )
         if repetitive:
             continue
         selected.append(cand)
+
+    # Relax min_gap to 2s if long-VOD spread left fewer than target_clips
+    if len(selected) < target_clips and min_gap > 2.0:
+        for cand in candidates:
+            if len(selected) >= target_clips:
+                break
+            overlaps = any(
+                not (cand["end"] + 2.0 <= s["start"] or cand["start"] >= s["end"] + 2.0)
+                for s in selected
+            )
+            if overlaps:
+                continue
+            repetitive = any(
+                _jaccard(cand["tokens"], s["tokens"]) > 0.60
+                for s in selected
+                if cand["tokens"] and s["tokens"]
+            )
+            if repetitive:
+                continue
+            selected.append(cand)
 
     results: list[dict[str, Any]] = []
     for idx, item in enumerate(selected, start=1):

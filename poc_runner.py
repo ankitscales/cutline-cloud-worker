@@ -271,7 +271,7 @@ def _configure_env() -> int:
     return max_source_bytes
 
 
-def _download_youtube_audio_only(url: str, dest_dir: Path, max_bytes: int) -> Path:
+def _download_youtube_audio_only(url: str, dest_dir: Path, max_bytes: int, cookiefile: Path | None = None) -> Path:
     """Download audio-only track for YouTube via yt-dlp to avoid full video before transcription."""
     import yt_dlp
 
@@ -285,6 +285,8 @@ def _download_youtube_audio_only(url: str, dest_dir: Path, max_bytes: int) -> Pa
         "no_warnings": True,
         "max_filesize": max_bytes,
     }
+    if cookiefile and cookiefile.is_file():
+        opts["cookiefile"] = str(cookiefile)
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
 
