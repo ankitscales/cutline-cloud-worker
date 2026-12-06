@@ -1,0 +1,88 @@
+name: Cutline YouTube Extraction Test (Isolated)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-youtube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Install yt-dlp and bgutil-ytdlp-pot-provider plugin
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade "yt-dlp[default]" bgutil-ytdlp-pot-provider
+
+      - name: Start bgutil PO Token HTTP server (unauthenticated, no Docker)
+        run: |
+          git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil
+          cd /tmp/bgutil/server
+          npm ci --silent
+          npx tsc
+          nohup node build/main.js --port 4416 --host 127.0.0.1 > /tmp/bgutil.log 2>&1 &
+          sleep 3
+          ps aux | grep "build/main.js" | grep -v grep
+
+      - name: Test unauthenticated YouTube extraction on both videos
+        run: |
+          mkdir -p /tmp/yt-test
+          python - << 'PY'
+          import os, subprocess, time, glob
+
+          urls = [
+              ("short_public", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+              ("previously_failed", "https://www.youtube.com/watch?v=91c96JtcIFg"),
+          ]
+
+          configs = [
+              ("bgutil_web", ["--js-runtimes", "deno", "--extractor-args", "youtube:player_client=default,web;youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"]),
+              ("android_vr_tv", ["--js-runtimes", "deno", "--extractor-args", "youtube:player_client=android_vr,tv"]),
+          ]
+
+          for label, url in urls:
+              print(f"\n=== TESTING {label}: {url} ===", flush=True)
+              for cname, extra_args in configs:
+                  for f in glob.glob("/tmp/yt-test/*"):
+                      os.remove(f)
+                  t0 = time.monotonic()
+                  cmd = [
+                      "yt-dlp",
+                      "--no-playlist",
+                      "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                      "-o", "/tmp/yt-test/audio.%(ext)s",
+                      *extra_args,
+                      url,
+                  ]
+                  res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                  elapsed = round(time.monotonic() - t0, 2)
+                  files = glob.glob("/tmp/yt-test/*")
+                  size = sum(os.path.getsize(f) for f in files)
+                  if res.returncode == 0 and size > 0:
+                      print(f"[{label}][{cname}] PASS in {elapsed}s | size={size} bytes", flush=True)
+                  else:
+                      err_lines = [l for l in (res.stderr or res.stdout).splitlines() if "ERROR:" in l or "WARNING:" in l][-5:]
+                      print(f"[{label}][{cname}] FAIL (rc={res.returncode}) in {elapsed}s | {err_lines}", flush=True)
+                  for f in files:
+                      os.remove(f)
+          PY
+
+      - name: Clean up temp files
+        if: always()
+        run: |
+          rm -rf /tmp/yt-test /tmp/bgutil /tmp/bgutil.log
