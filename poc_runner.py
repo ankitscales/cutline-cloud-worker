@@ -252,9 +252,13 @@ def _configure_env() -> int:
     os.environ["YOUTUBE_DOWNLOAD_MAX_BYTES"] = str(max_source_bytes)
     os.environ["TEMP_DIR"] = str(TEMP_DIR)
     os.environ["OUTPUT_DIR"] = str(OUTPUT_DIR)
-    # Keep single-thread BLAS/OMP: 4-thread OpenMP/OpenBLAS regressed Whisper base (941s vs 589s)
+    # Keep single-thread BLAS/OMP: 4-thread OpenMP/OpenBLAS regressed Whisper;
+    # Faster-Whisper manages its own CTranslate2 thread pool via CUTLINE_WHISPER_THREADS.
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["OMP_NUM_THREADS"] = "1"
+    cpu_count = os.cpu_count() or 4
+    os.environ.setdefault("CUTLINE_WHISPER_THREADS", str(max(1, min(4, cpu_count))))
+    os.environ.setdefault("FFMPEG_ENCODE_THREADS", str(max(1, cpu_count // 2)))
 
     if str(ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(ROOT_DIR))
@@ -653,14 +657,32 @@ async def run_job(
             f"in {metrics['section_download_seconds']}s",
         )
 
-        video_path = await VideoService.prepare_source(video_path)
+        t_prep_start = time.monotonic()
+        if section_mode == "full_fallback":
+            video_path = await VideoService.prepare_source(video_path)
+        metrics["prepare_seconds"] = round(time.monotonic() - t_prep_start, 2)
 
-        # 6. Render clips in parallel (up to 2 concurrent) with SupoClips' reframing, face tracking & captions
+        # 6. Adaptive parallel clip rendering (pins FFmpeg threads to avoid 4-vCPU oversubscription)
         t_render_start = time.monotonic()
         time_map = await run_in_thread(load_time_map, video_path)
         max_clip_seconds = clip_duration(clip_length).maximum
         broll_session = BRollSession()
-        render_sem = asyncio.Semaphore(2)
+        cpu_count = os.cpu_count() or 4
+        max_workers = 1 if cpu_count <= 2 else (2 if cpu_count <= 5 else 3)
+        render_workers = max(1, min(max_workers, len(segments)))
+        ffmpeg_threads = max(1, cpu_count // render_workers)
+        try:
+            import supoclip.media.common as _sc_common
+            import supoclip.media.ffmpeg as _sc_ffmpeg
+
+            _sc_common.FFMPEG_ENCODE_THREADS = ffmpeg_threads
+            _sc_ffmpeg.FFMPEG_ENCODE_THREADS = ffmpeg_threads
+        except Exception:
+            pass
+        metrics["render_workers"] = render_workers
+        metrics["ffmpeg_encode_threads"] = ffmpeg_threads
+        _log("render", f"Render plan: workers={render_workers}, ffmpeg_threads={ffmpeg_threads}, cpu_count={cpu_count}")
+        render_sem = asyncio.Semaphore(render_workers)
         completed_renders = 0
 
         async def _render_one(index: int, segment: dict[str, Any]) -> dict[str, Any] | None:
