@@ -14,32 +14,31 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
       - name: Set up Deno
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Install yt-dlp and bgutil-ytdlp-pot-provider plugin
+      - name: Install Cloudflare WARP (free, anonymous proxy mode, no card/account)
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos proxy port 40000
+          warp-cli --accept-tos connect
+          sleep 4
+          warp-cli --accept-tos status
+          curl -s --socks5-hostname 127.0.0.1:40000 https://cloudflare.com/cdn-cgi/trace | grep -E 'ip=|warp=' || true
+
+      - name: Install yt-dlp
         run: |
           python -m pip install --upgrade pip
-          pip install --upgrade "yt-dlp[default]" bgutil-ytdlp-pot-provider
+          pip install --upgrade "yt-dlp[default]"
 
-      - name: Start bgutil PO Token HTTP server (unauthenticated, no Docker)
-        run: |
-          git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil
-          cd /tmp/bgutil/server
-          npm ci --silent
-          npx tsc
-          nohup node build/main.js --port 4416 --host 127.0.0.1 > /tmp/bgutil.log 2>&1 &
-          sleep 3
-          ps aux | grep "build/main.js" | grep -v grep
-
-      - name: Test unauthenticated YouTube extraction on both videos
+      - name: Test unauthenticated YouTube extraction via WARP proxy
         run: |
           mkdir -p /tmp/yt-test
           python - << 'PY'
@@ -50,39 +49,34 @@ jobs:
               ("previously_failed", "https://www.youtube.com/watch?v=91c96JtcIFg"),
           ]
 
-          configs = [
-              ("bgutil_web", ["--js-runtimes", "deno", "--extractor-args", "youtube:player_client=default,web;youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"]),
-              ("android_vr_tv", ["--js-runtimes", "deno", "--extractor-args", "youtube:player_client=android_vr,tv"]),
-          ]
-
           for label, url in urls:
-              print(f"\n=== TESTING {label}: {url} ===", flush=True)
-              for cname, extra_args in configs:
-                  for f in glob.glob("/tmp/yt-test/*"):
-                      os.remove(f)
-                  t0 = time.monotonic()
-                  cmd = [
-                      "yt-dlp",
-                      "--no-playlist",
-                      "-f", "bestaudio[ext=m4a]/bestaudio/best",
-                      "-o", "/tmp/yt-test/audio.%(ext)s",
-                      *extra_args,
-                      url,
-                  ]
-                  res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-                  elapsed = round(time.monotonic() - t0, 2)
-                  files = glob.glob("/tmp/yt-test/*")
-                  size = sum(os.path.getsize(f) for f in files)
-                  if res.returncode == 0 and size > 0:
-                      print(f"[{label}][{cname}] PASS in {elapsed}s | size={size} bytes", flush=True)
-                  else:
-                      err_lines = [l for l in (res.stderr or res.stdout).splitlines() if "ERROR:" in l or "WARNING:" in l][-5:]
-                      print(f"[{label}][{cname}] FAIL (rc={res.returncode}) in {elapsed}s | {err_lines}", flush=True)
-                  for f in files:
-                      os.remove(f)
+              for f in glob.glob("/tmp/yt-test/*"):
+                  os.remove(f)
+              t0 = time.monotonic()
+              cmd = [
+                  "yt-dlp",
+                  "--no-playlist",
+                  "--proxy", "socks5://127.0.0.1:40000",
+                  "--js-runtimes", "deno",
+                  "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                  "-o", "/tmp/yt-test/audio.%(ext)s",
+                  url,
+              ]
+              res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+              elapsed = round(time.monotonic() - t0, 2)
+              files = glob.glob("/tmp/yt-test/*")
+              size = sum(os.path.getsize(f) for f in files)
+              if res.returncode == 0 and size > 0:
+                  print(f"[{label}][warp] PASS in {elapsed}s | size={size} bytes", flush=True)
+              else:
+                  err_lines = [l for l in (res.stderr or res.stdout).splitlines() if "ERROR:" in l or "WARNING:" in l][-5:]
+                  print(f"[{label}][warp] FAIL (rc={res.returncode}) in {elapsed}s | {err_lines}", flush=True)
+              for f in files:
+                  os.remove(f)
           PY
 
-      - name: Clean up temp files
+      - name: Clean up temp files and disconnect WARP
         if: always()
         run: |
-          rm -rf /tmp/yt-test /tmp/bgutil /tmp/bgutil.log
+          warp-cli --accept-tos disconnect || true
+          rm -rf /tmp/yt-test
