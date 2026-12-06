@@ -594,10 +594,14 @@ def _get_faster_whisper_model(model_name: str = "base"):
 
 def _transcribe_with_faster_whisper(audio_path: Path, model_name: str, whisper_language: Optional[str]) -> Dict[str, Any]:
     model = _get_faster_whisper_model(model_name)
+    beam_size = max(1, int(os.getenv("CUTLINE_WHISPER_BEAM_SIZE") or "1"))
     segments_iter, info = model.transcribe(
         str(audio_path),
         word_timestamps=True,
         language=whisper_language,
+        beam_size=beam_size,
+        best_of=1,
+        condition_on_previous_text=False,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
     )
@@ -647,23 +651,27 @@ def transcribe_with_whisper(
     video_path: Path, model_name: str = "base", language: Optional[str] = None
 ) -> Dict[str, Any]:
     """Transcribe video using Faster-Whisper INT8 (with openai-whisper fallback)."""
-    audio_path = _prepare_audio_for_transcription(video_path)
     whisper_language = language.split("_", 1)[0] if language else None
     engine = (os.getenv("CUTLINE_WHISPER_ENGINE") or "auto").strip().lower()
 
     if engine in ("auto", "faster", "faster-whisper"):
         try:
+            # Faster-Whisper decodes single-stream audio/video directly via PyAV, avoiding a 15s mp3 re-encode
+            audio_stream = select_audio_stream_index(video_path)
+            direct_input = video_path if audio_stream in (None, 0) else _prepare_audio_for_transcription(video_path)
             logger.info(
-                "Starting Faster-Whisper INT8 transcription: %s (language: %s)",
+                "Starting Faster-Whisper INT8 transcription: %s (language: %s, direct=%s)",
                 model_name,
                 whisper_language or "auto",
+                direct_input == video_path,
             )
-            return _transcribe_with_faster_whisper(audio_path, model_name, whisper_language)
+            return _transcribe_with_faster_whisper(direct_input, model_name, whisper_language)
         except Exception as exc:
             if engine in ("faster", "faster-whisper"):
                 raise
             logger.warning("Faster-Whisper unavailable (%s); falling back to openai-whisper", exc)
 
+    audio_path = _prepare_audio_for_transcription(video_path)
     model = _get_whisper_model(model_name)
     logger.info(
         "Starting Whisper transcription with model: %s (language: %s)",

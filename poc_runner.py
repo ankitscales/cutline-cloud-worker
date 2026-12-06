@@ -309,7 +309,7 @@ async def run_job(
     max_source_bytes = _configure_env()
     t_job_start = time.monotonic()
 
-    from app.local_highlights import select_local_highlights
+    from app.local_highlights import _extract_audio_energy_per_second, select_local_highlights
     from supoclip.broll import BRollSession
     from supoclip.clip_duration import clip_duration
     from supoclip.config import get_config
@@ -514,11 +514,11 @@ async def run_job(
         _log("audio_download", audio_done_msg)
         publisher.update("downloading", 30, audio_done_msg, log_message=audio_done_msg, force_sync=True)
 
-        # 3. Transcribe with cached Whisper base model
+        # 3. Transcribe with cached Whisper base model + overlap audio energy extraction
         t_tx_start = time.monotonic()
         _log("transcribe", "Transcribing audio with cached Whisper (base)...")
         publisher.update("transcribing", 35, "Transcribing with Whisper (base)...", log_message="Transcription started (Whisper base)", force_sync=True)
-        transcript_text = await _run_with_heartbeat(
+        transcript_coro = _run_with_heartbeat(
             VideoService.generate_transcript(
                 audio_path,
                 processing_mode="fast",
@@ -529,6 +529,8 @@ async def run_job(
             label="Transcribing with Whisper (base)",
             interval=10.0,
         )
+        energy_coro = run_in_thread(_extract_audio_energy_per_second, audio_path)
+        transcript_text, precomputed_energy = await asyncio.gather(transcript_coro, energy_coro)
         transcript_data = await run_in_thread(load_cached_transcript_data, audio_path)
         metrics["transcribe_seconds"] = round(time.monotonic() - t_tx_start, 2)
         tx_done_msg = f"Transcription completed ({len(transcript_text or '')} chars in {metrics['transcribe_seconds']}s)"
@@ -547,6 +549,7 @@ async def run_job(
             transcript_text=transcript_text or "",
             duration_seconds=file_duration,
             clip_length=clip_length,
+            precomputed_energy=precomputed_energy,
         )
         if not segments:
             raise RuntimeError("No usable clip moments found.")

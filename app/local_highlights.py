@@ -499,6 +499,7 @@ def select_local_highlights(
     duration_seconds: float,
     clip_length: str = "auto",
     max_clips: int = 5,
+    precomputed_energy: Optional[list[float]] = None,
 ) -> list[dict[str, Any]]:
     """Select ranked, non-overlapping highlight segments using multi-signal local analysis."""
     bounds = clip_duration(clip_length)
@@ -507,7 +508,7 @@ def select_local_highlights(
     ideal_min = float(bounds.ideal_minimum)
     ideal_max = float(bounds.ideal_maximum)
 
-    energy = _extract_audio_energy_per_second(video_path)
+    energy = precomputed_energy if precomputed_energy is not None else _extract_audio_energy_per_second(video_path)
     utterances = _extract_utterances(transcript_data)
 
     effective_dur = float(duration_seconds or 0.0)

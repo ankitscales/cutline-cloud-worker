@@ -70,7 +70,7 @@ _STATE_TTL_SECONDS = 6 * 3600.0
 _SECTION_TOLERANCE_SECONDS = 1.0
 # Selected sections of an HLS VOD are fetched fragment by fragment, a few at a
 # time: one proxied connection runs at ~1 MiB/s, slower than 1080p60 plays.
-_HLS_SECTION_WORKERS = 6
+_HLS_SECTION_WORKERS = 8
 _HLS_FRAGMENT_ATTEMPTS = 3
 _HLS_CHUNK_BYTES = 1024 * 1024
 # Actor media URLs are signed and expire; an old preflight result (e.g. a manual
@@ -510,7 +510,7 @@ def _ydl_options(provider, output, *, audio=False, ranges=None, session=None, so
         "max_filesize": c.youtube_download_max_bytes,
         "external_downloader": {"default": "native"},
         "hls_prefer_native": True,
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 6,
         "skip_unavailable_fragments": False,
         # yt-dlp's HLS downloader may otherwise delegate unsupported manifests
         # to ffmpeg, bypassing response accounting and cooperative cancellation.
@@ -822,7 +822,8 @@ def _hls_section_pieces(source: dict | str, provider: str, work_dir: Path, range
 
     pieces: list[CachedPiece] = []
     with local_work():
-        for number, (first, last) in enumerate(spans):
+        def _build_span(item: tuple[int, tuple[int, int]]) -> tuple[int, CachedPiece]:
+            number, (first, last) = item
             init = segments[first].init
             raw = work_dir / f"span-{number:03d}.raw{'.mp4' if init else '.ts'}"
             with raw.open("wb") as handle:
@@ -841,7 +842,15 @@ def _hls_section_pieces(source: dict | str, provider: str, work_dir: Path, range
             actual, wanted = _probe(span_path), end - start
             if actual is None or abs(actual - wanted) > max(_SECTION_TOLERANCE_SECONDS, wanted * 0.02):
                 raise RuntimeError(f"section {start:.1f}-{end:.1f}s came back {actual or 0:.1f}s long; refusing an inaccurate cut")
-            pieces.append(CachedPiece(start, end, span_path))
+            return number, CachedPiece(start, end, span_path)
+
+        if len(spans) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(spans))) as norm_pool:
+                built = list(norm_pool.map(_build_span, enumerate(spans)))
+            built.sort(key=lambda x: x[0])
+            pieces = [p for _, p in built]
+        else:
+            pieces = [_build_span(item)[1] for item in enumerate(spans)]
     slices = []
     for a, b in ranges:
         piece = next((p for p in pieces if p.start <= a + 1e-6 and b <= p.end + 1e-6), None)
