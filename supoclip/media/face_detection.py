@@ -24,7 +24,7 @@ YUNET_TOP_K = 50
 
 # Frames wider than this are downscaled before detection: YuNet's cost grows
 # with input size, and talking-head faces stay well above its ~10px minimum.
-YUNET_MAX_INPUT_WIDTH = 960
+YUNET_MAX_INPUT_WIDTH = 640
 
 FaceBox = Tuple[float, float, float, float, float]  # (x, y, w, h, score) in px
 

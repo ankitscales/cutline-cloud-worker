@@ -754,16 +754,27 @@ def _detect_face_boxes(frame_bgr, face_detector, haar) -> List[Tuple[float, floa
 
     if not boxes:
         try:
-            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-            min_side = max(14, int(w * 0.04))
+            haar_scale = 1.0
+            haar_frame = frame_bgr
+            if w > 640:
+                haar_scale = 640.0 / float(w)
+                haar_frame = cv2.resize(
+                    frame_bgr,
+                    (640, max(1, int(round(h * haar_scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            gray = cv2.cvtColor(haar_frame, cv2.COLOR_BGR2GRAY)
+            hw = haar_frame.shape[1]
+            min_side = max(14, int(hw * 0.04))
             for (fx, fy, fw, fh) in haar.detectMultiScale(
                 gray,
                 scaleFactor=1.2,  # coarser scale steps -> ~2x faster
                 minNeighbors=3,
                 minSize=(min_side, min_side),
-                maxSize=(int(w * 0.7), int(h * 0.7)),
+                maxSize=(int(hw * 0.7), int(haar_frame.shape[0] * 0.7)),
             ):
-                boxes.append((float(fw * fh), float(fx), float(fy), float(fw), float(fh)))
+                sx, sy, sw, sh = fx / haar_scale, fy / haar_scale, fw / haar_scale, fh / haar_scale
+                boxes.append((float(sw * sh), float(sx), float(sy), float(sw), float(sh)))
         except Exception:
             pass
 
