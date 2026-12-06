@@ -137,7 +137,10 @@ class _StatusPublisher:
 
         if self.release_tag and os.getenv("GH_TOKEN") and (force_sync or (now - self._last_upload) >= 8.0):
             self._last_upload = now
-            threading.Thread(target=self._upload_status, daemon=True).start()
+            if stage == "error":
+                self._upload_status()
+            else:
+                threading.Thread(target=self._upload_status, daemon=True).start()
 
     def _upload_status(self) -> None:
         if not self.release_tag:
@@ -748,6 +751,11 @@ async def run_job(
             f"total_dl={_fmt_mib(metrics['total_downloaded_bytes'])}",
         )
         return {"clips_dir": str(clips_dir), "manifest_path": str(manifest_path), "manifest": manifest}
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        _log("error", err_msg)
+        publisher.update("error", 0, err_msg, log_message=err_msg, force_sync=True)
+        raise
     finally:
         try:
             if source_type == "youtube" and video_path is not None:
